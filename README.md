@@ -31,11 +31,12 @@ skills: [skills/review]
 mcps:
   docs: {command: node, args: [docs-mcp.js]}
 workspace: repo            # the agent works on a private copy
+artifacts: [REVIEW.md]     # extracted after the run (default: none); `all` = every file it wrote
 sandbox: {backend: openshell, providers: [anthropic]}
 ```
 
 ```bash
-ghostlab exec --agent agent.yaml "Review src/app.py" --collect REVIEW.md
+ghostlab exec --agent agent.yaml "Review src/app.py"   # REVIEW.md lands in <run>/turn-1/artifacts/
 ```
 
 ```python

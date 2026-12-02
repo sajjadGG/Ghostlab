@@ -55,3 +55,12 @@ def test_run_resume_and_status(tmp_path: Path, capsys) -> None:
     assert main(args) == 0  # a changed param recomputes
     assert (run_dir / "results.jsonl").read_text().split() == ["2", "10"]
     assert main(["run", f"{pipeline}:nope", "--run-dir", str(run_dir)]) == 2
+
+
+def test_exec_extracts_artifacts_and_reports_missing(tmp_path: Path, capsys) -> None:
+    code = main(["exec", "--agent", str(agent_file(tmp_path)), "write:out.txt",
+                 "--artifact", "out.txt", "--artifact", "missing.txt",
+                 "--run-dir", str(tmp_path / "run")])
+    err = capsys.readouterr().err
+    assert code == 0 and "missing artifacts: missing.txt" in err
+    assert (tmp_path / "run/turn-1/artifacts/out.txt").read_text() == "written\n"

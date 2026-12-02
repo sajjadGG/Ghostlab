@@ -18,6 +18,7 @@ mcp_config: .mcp.json                # or load servers from an existing config f
 workspace: repo                      # a directory the agent works on (always a copy)
 env: {API_BASE: "${API_BASE}"}       # extra environment; ${VAR} expands on the host
 timeout: 900                         # seconds per turn
+artifacts: [REVIEW.md, reports/]     # files/folders to extract after each turn, or `all`
 options: {}                          # harness-specific settings, below
 sandbox: {backend: openshell}        # where it runs, below
 ```
@@ -44,6 +45,29 @@ and skills are sent on the first turn only.
 `collect` copies workspace paths into the turn directory before the sandbox is
 torn down; they are listed in `result.files`.
 
+### Artifacts
+
+`artifacts` names what to extract from the sandbox when a turn finishes. By
+default it is empty and nothing is extracted. It takes:
+
+| Value | Extracts |
+| --- | --- |
+| `REPORT.md` | one file |
+| `[REPORT.md, out/data.json]` | a list of files |
+| `reports/` | a folder, recursively |
+| `all` | every workspace file the agent created or modified during the turn |
+
+Paths are relative to the workspace, or absolute inside the sandbox
+(`/tmp/log.txt` lands at `artifacts/tmp/log.txt`); `..` is not allowed, and
+`./all` names a file called `all`. Entries can be mixed, e.g.
+`[all, /tmp/log.txt]`.
+
+Everything lands under `<run_dir>/turn-N/artifacts/` at the same relative path
+and is listed in `result.artifacts`. A requested path that does not exist is
+listed in `result.missing_artifacts`; it does not fail the turn, so check that
+list when an output is required. In a multi-turn session each turn extracts
+into its own directory, and `all` means the files written during that turn.
+
 ### Result
 
 | Field | Meaning |
@@ -54,10 +78,11 @@ torn down; they are listed in `result.files`.
 | `json()` | the JSON value in the answer (tolerates prose and code fences) |
 | `check()` | returns the result, or raises `AgentError` if it did not complete |
 | `tool_calls` / `builtin_calls` | MCP calls and built-in tool calls: server, tool, status, arguments, result, error |
+| `artifacts` / `missing_artifacts` | paths extracted into `artifacts/`, and requested paths that did not exist |
 | `session_id`, `turn`, `duration`, `exit_code`, `error`, `files`, `dir` | the rest of the trace |
 
 Each turn writes `prompt.txt`, `stdout.txt`, `stderr.txt`, `answer.md`,
-`result.json`, and `files/` under `<run_dir>/turn-N/`.
+`result.json`, `files/`, and `artifacts/` under `<run_dir>/turn-N/`.
 
 ## Harnesses
 

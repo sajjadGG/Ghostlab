@@ -46,7 +46,7 @@ and nothing downstream sees it.
 | --- | --- |
 | `ctx.run(agent, prompt, check=True, collect=())` | one agent task, cached (see below); raises `AgentError` unless it completes, when `check` is set |
 | `ctx.session(agent)` | a multi-turn `Session`, as a context manager |
-| `ctx.agent(name, **overrides)` | the agent passed as parameter `name`: an `Agent`, a config path, or an inline mapping |
+| `ctx.agent(name, **overrides)` | the agent passed as parameter `name`: an `Agent`, a config path, or an inline mapping. E.g. `ctx.agent("writer", artifacts=["report.md"])` extracts the file into each call's `turn-1/artifacts/` and lists it in `result.missing_artifacts` if the agent did not write it |
 | `ctx.agents(name)` | several agents passed as parameter `name`, by label: a `{label: config}` mapping, or a list labelled by agent name. Use it to run the same items against several models or harnesses |
 | `ctx.params` | the pipeline parameters (defaults merged with run-time ones) |
 | `ctx.dir` | this item's directory, for any artifacts the stage writes |

@@ -14,6 +14,7 @@ configuration.
 ```bash
 ghostlab exec --agent agent.yaml "Draft release notes into RELEASE.md" --collect RELEASE.md
 echo "Summarize this" | ghostlab exec --agent agent.yaml -
+ghostlab exec --agent agent.yaml "Build the report" --artifact report.md --artifact charts/
 ```
 
 | Flag | Meaning |
@@ -24,6 +25,7 @@ echo "Summarize this" | ghostlab exec --agent agent.yaml -
 | `--sandbox openshell\|local` | override the execution boundary |
 | `--provider NAME` | attach an OpenShell provider (repeatable) |
 | `--collect PATH` | copy a workspace path into the run dir (repeatable) |
+| `--artifact PATH` | extract a file or folder into `turn-1/artifacts/` (repeatable); `all` extracts every file the agent wrote. Replaces the config's `artifacts`; missing ones are listed on stderr and in `missing_artifacts` |
 | `--run-dir DIR` | where to keep the trace (default `runs/<timestamp>-<agent>`) |
 | `--json` | print the full result instead of the answer |
 

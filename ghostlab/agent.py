@@ -17,6 +17,7 @@ mcps:
   docs: {command: node, args: [docs-mcp.js]}
   hub:  {url: "https://hub.example/mcp", headers: {Authorization: "Bearer ${HUB_TOKEN}"}}
 workspace: repo
+artifacts: [REVIEW.md, reports/]   # or `all`: every file the agent wrote
 sandbox: {backend: openshell, providers: [anthropic]}
 ```
 """
@@ -97,6 +98,22 @@ def _parse_mcps(raw: Any, base: Path) -> tuple[MCP, ...]:
     return tuple(MCP.parse(str(name), spec, base) for name, spec in servers.items())
 
 
+def _artifact_paths(raw: Any) -> tuple[str, ...]:
+    """``artifacts`` as a tuple: one path, a list of paths, or ``all``."""
+    if raw is None:
+        return ()
+    values = [raw] if isinstance(raw, (str, Path)) else list(raw)
+    paths: list[str] = []
+    for value in values:
+        text = str(value).strip()
+        if not text:
+            raise ConfigError("artifacts entries must be non-empty paths")
+        if ".." in Path(text).parts:
+            raise ConfigError(f"artifacts paths may not contain '..': {text!r}")
+        paths.append(text)
+    return tuple(dict.fromkeys(paths))
+
+
 def _skill_path(value: Any, base: Path) -> Path:
     path = _resolve(value, base)
     if path.is_dir():
@@ -119,6 +136,7 @@ class Agent:
     env: Mapping[str, str] = field(default_factory=dict)
     options: Mapping[str, Any] = field(default_factory=dict)
     timeout: int = 900
+    artifacts: tuple[str, ...] = ()  # paths to extract after each turn; () extracts nothing
     sandbox: Sandbox = field(default_factory=Sandbox)
 
     def __post_init__(self) -> None:
@@ -129,6 +147,7 @@ class Agent:
             "skills": tuple(Path(p) for p in self.skills),
             "instruction_files": tuple(Path(p) for p in self.instruction_files),
             "workspace": _resolve(self.workspace, cwd) if self.workspace else None,
+            "artifacts": _artifact_paths(self.artifacts),
             "sandbox": self.sandbox if isinstance(self.sandbox, Sandbox)
             else Sandbox.from_dict(self.sandbox, cwd),
         }
@@ -205,6 +224,8 @@ class Agent:
             "workspace": str(self.workspace) if self.workspace else None,
             "env": dict(self.env), "options": dict(self.options),
             "timeout": self.timeout, "sandbox": self.sandbox.to_dict(),
+            # Omitted when unset, so existing call caches keep their fingerprints.
+            **({"artifacts": list(self.artifacts)} if self.artifacts else {}),
         }
 
     # -- running ----------------------------------------------------------- #
@@ -220,7 +241,8 @@ class Agent:
         """Run one task headlessly and return the agent's answer and trace.
 
         ``collect`` names workspace-relative paths to copy into the run dir
-        before the sandbox is torn down.
+        before the sandbox is torn down. To extract outputs as artifacts
+        (reporting any that are missing), set the agent's ``artifacts``.
         """
         with self.session(run_dir) as session:
             return session.send(prompt, collect=collect)

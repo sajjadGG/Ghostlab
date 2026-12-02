@@ -5,6 +5,7 @@ multi-turn conversation keeps both the harness session and the workspace
 edits between turns. Every turn leaves a trace on disk::
 
     <run_dir>/turn-1/prompt.txt  stdout.txt  stderr.txt  answer.md  result.json  files/
+                     artifacts/   (the agent's ``artifacts``, when it names any)
 
 and returns a :class:`Result`. Failures are classified rather than raised —
 ``timed_out``, ``model_unavailable``, ``sandbox_error``, ``harness_error``,
@@ -21,7 +22,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 from ._util import extract_json, read_json, utc_now, write_json, write_text
 from .harnesses import HARNESSES, Invocation
-from .sandbox import Box, Completed, LocalBox, OpenShellBox, SandboxError
+from .sandbox import ALL_ARTIFACTS, PATH_MISSING, Box, Completed, LocalBox, OpenShellBox, SandboxError
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -62,6 +63,8 @@ class Result:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     builtin_calls: list[dict[str, Any]] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
+    artifacts: list[str] = field(default_factory=list)
+    missing_artifacts: list[str] = field(default_factory=list)
     started_at: str = ""
 
     @property
@@ -162,6 +165,8 @@ class Session:
         done = Completed(125, "", "")
         try:
             self.box.start()
+            if ALL_ARTIFACTS in self.agent.artifacts:
+                self.box.mark()
             if self._base is None:
                 self._base = self.harness.invocation(
                     self.agent, workdir=self.box.workdir, inside=self.box.inside,
@@ -186,6 +191,7 @@ class Session:
                     result.files.append(path)
                 except SandboxError as exc:
                     result.error = (result.error + f"; could not collect {path}: {exc.detail}")[:500]
+            self._extract(result, turn_dir / "artifacts")
         except SandboxError as exc:
             result.status, result.error = "sandbox_error", str(exc)[:500]
         result.session_id = self.session_id
@@ -196,3 +202,32 @@ class Session:
         write_text(turn_dir / "answer.md", result.answer + ("\n" if result.answer else ""))
         write_json(turn_dir / "result.json", result.to_dict())
         return result
+
+    def _extract(self, result: Result, dest: Path) -> None:
+        """Copy the agent's ``artifacts`` out of the box into ``dest``.
+
+        Each path lands at the same relative place under ``dest`` (absolute
+        paths without their leading ``/``); ``all`` expands to every workspace
+        file created or changed during this turn. A path that does not exist
+        is listed in ``result.missing_artifacts`` rather than failing the turn.
+        """
+        wanted: list[str] = []
+        for path in self.agent.artifacts:
+            if path != ALL_ARTIFACTS:
+                wanted.append(path)
+                continue
+            try:
+                wanted += self.box.changed()
+            except SandboxError as exc:
+                result.error = (result.error + f"; could not list written files: {exc.detail}"
+                                ).lstrip("; ")[:500]
+        for path in dict.fromkeys(wanted):
+            name = path.strip("/") or "root"
+            try:
+                self.box.fetch(path, dest / name)
+                result.artifacts.append(name)
+            except SandboxError as exc:
+                if exc.kind != PATH_MISSING:
+                    result.error = (result.error + f"; could not extract {path}: {exc.detail}"
+                                    ).lstrip("; ")[:500]
+                result.missing_artifacts.append(path)

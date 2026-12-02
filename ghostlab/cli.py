@@ -38,6 +38,10 @@ def _parser() -> argparse.ArgumentParser:
     run_one.add_argument("--timeout", type=int, default=0, help="Turn timeout in seconds.")
     run_one.add_argument("--collect", action="append", default=[], metavar="PATH",
                          help="Copy a workspace path into the run dir (repeatable).")
+    run_one.add_argument("--artifact", action="append", default=[], metavar="PATH",
+                         help="Extract a file or folder into the turn's artifacts/ and report "
+                              "it if missing (repeatable); 'all' extracts every file the agent "
+                              "wrote. Replaces the agent's artifacts.")
     run_one.add_argument("--run-dir", type=Path, help="Where to keep the trace.")
     run_one.add_argument("--json", action="store_true", help="Print the full result as JSON.")
 
@@ -71,6 +75,8 @@ def _exec(args: argparse.Namespace) -> int:
         overrides["timeout"] = args.timeout
     if args.workspace:
         overrides["workspace"] = args.workspace
+    if args.artifact:
+        overrides["artifacts"] = tuple(args.artifact)
     agent = Agent.load(args.agent).with_(**overrides)
     if args.sandbox or args.provider:
         agent = agent.with_(sandbox=dataclasses.replace(
@@ -85,6 +91,11 @@ def _exec(args: argparse.Namespace) -> int:
             print(result.answer)
         print(f"[{result.status}] {result.dir}" + (f" — {result.error}" if result.error else ""),
               file=sys.stderr)
+        if result.artifacts:
+            print(f"artifacts: {result.dir / 'artifacts'} ({len(result.artifacts)})",
+                  file=sys.stderr)
+        if result.missing_artifacts:
+            print(f"missing artifacts: {', '.join(result.missing_artifacts)}", file=sys.stderr)
     return 0 if result.ok else 1
 
 
