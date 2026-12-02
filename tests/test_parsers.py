@@ -38,12 +38,18 @@ def test_codex_items_errors_and_thread_id() -> None:
                                             "arguments": {}, "result": {"ok": 1}, "status": "completed"}},
         {"type": "item.completed", "item": {"type": "mcp_tool_call", "server": "c", "tool": "u",
                                             "error": {"message": "boom"}, "status": "failed"}},
+        {"type": "item.completed", "item": {"type": "web_search", "query": "cafe vancouver",
+                                            "action": {"type": "search", "query": "cafe vancouver"},
+                                            "results": [{"url": "https://a.example"}]}},
         {"type": "item.completed", "item": {"type": "agent_message", "text": "Done."}},
         {"type": "turn.failed", "error": {"message": "quota exceeded"}},
     ))
     assert parsed.session_id == "th-9"
     assert parsed.message == "Done."
     assert [c["status"] for c in parsed.tool_calls] == ["completed", "failed"]
+    search = parsed.builtin_calls[0]
+    assert (search["tool"], search["arguments"]["query"]) == ("web_search", "cafe vancouver")
+    assert search["result"] == [{"url": "https://a.example"}]
     assert parsed.errors == ["quota exceeded"]
 
 

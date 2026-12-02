@@ -1,0 +1,8 @@
+# Haiku in Copilot CLI. Tools need approval, which headless runs deny, and the
+# working directory's custom instructions are ignored.
+harness: copilot
+model: claude-haiku-5.5
+instruction_files: [instructions.md]
+options: {allow_all_tools: false, no_custom_instructions: true}
+timeout: 180
+sandbox: local

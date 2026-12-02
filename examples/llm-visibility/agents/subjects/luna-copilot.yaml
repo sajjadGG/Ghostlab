@@ -1,0 +1,6 @@
+harness: copilot
+model: gpt-6-luna
+instruction_files: [instructions.md]
+options: {allow_all_tools: false, no_custom_instructions: true, reasoning_effort: medium}
+timeout: 240
+sandbox: local

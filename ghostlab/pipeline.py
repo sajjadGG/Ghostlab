@@ -118,18 +118,24 @@ class Context:
     def agent(self, name: str, **overrides: Any) -> Agent:
         """The agent passed as parameter ``name``: an :class:`Agent`, a config
         path, or an inline mapping. Keyword overrides apply on top."""
+        agent = _as_agent(self._param(name), name)
+        return agent.with_(**overrides) if overrides else agent
+
+    def agents(self, name: str) -> dict[str, Agent]:
+        """The agents passed as parameter ``name``, by label: a mapping of
+        label to agent config, or a list of configs labelled by agent name."""
+        value = self._param(name)
+        if isinstance(value, Mapping):
+            return {str(label): _as_agent(spec, str(label)) for label, spec in value.items()}
+        if isinstance(value, (list, tuple)):
+            agents = [_as_agent(spec, f"{name}-{i}") for i, spec in enumerate(value, start=1)]
+            return {agent.name: agent for agent in agents}
+        raise ConfigError(f"parameter {name!r} is not a mapping or list of agent configs")
+
+    def _param(self, name: str) -> Any:
         if name not in self.params:
             raise ConfigError(f"stage {self.stage!r} needs parameter {name!r} (an agent config)")
-        value = self.params[name]
-        if isinstance(value, Agent):
-            agent = value
-        elif isinstance(value, (str, Path)):
-            agent = Agent.load(value)
-        elif isinstance(value, Mapping):
-            agent = Agent.from_dict({"name": name, **value})
-        else:
-            raise ConfigError(f"parameter {name!r} is not an agent config: {value!r}")
-        return agent.with_(**overrides) if overrides else agent
+        return self.params[name]
 
     def run(self, agent: Agent, prompt: str, *, check: bool = True,
             collect: Sequence[str] = ()) -> Result:
@@ -173,8 +179,25 @@ class RunReport:
         return not self.failures
 
 
-def _jsonable(params: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: v.to_dict() if isinstance(v, Agent) else v for k, v in params.items()}
+def _as_agent(value: Any, name: str) -> Agent:
+    """An :class:`Agent`, a config path, or an inline mapping, as an Agent."""
+    if isinstance(value, Agent):
+        return value
+    if isinstance(value, (str, Path)):
+        return Agent.load(value)
+    if isinstance(value, Mapping):
+        return Agent.from_dict({"name": name, **value})
+    raise ConfigError(f"parameter {name!r} is not an agent config: {value!r}")
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, Agent):
+        return value.to_dict()
+    if isinstance(value, Mapping):
+        return {k: _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    return value
 
 
 class Pipeline:

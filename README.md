@@ -98,6 +98,7 @@ ghostlab status runs/mcp-eval
 | Example | What it shows |
 | --- | --- |
 | [`examples/mcp-eval`](examples/mcp-eval/pipeline.py) | describe an MCP → generate scenarios → emulated-user conversations judged by an agent → report |
+| [`examples/llm-visibility`](examples/llm-visibility/pipeline.py) | do AI assistants recommend a business, and how differently do they answer? customer personas → their queries → five model/harness pairs → graded recommendations and answer diversity |
 | [`examples/batch-label`](examples/batch-label/pipeline.py) | label a dataset with eight agents in parallel, validating every answer |
 | [`examples/release-notes`](examples/release-notes/agent.yaml) | one configured agent with instructions, a skill, and a workspace |
 | [`examples/agents`](examples/agents) | a starting config for each harness |
