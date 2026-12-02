@@ -99,3 +99,67 @@ def test_openshell_copies_secret_files_outside_the_workspace(openshell, local_ag
     uploads = [c for c in openshell.calls() if c[:2] == ["sandbox", "upload"]]
     assert uploads[0][3:5] == [str(secret), "/opt/agent/share/auth.json"]
     assert ["sandbox", "exec"] == next(c for c in openshell.calls() if "/bin/chmod" in c)[:2]
+
+
+def test_no_artifacts_are_extracted_by_default(local_agent: Agent, tmp_path: Path) -> None:
+    result = local_agent.run("write:out.txt", tmp_path / "run")
+    assert result.artifacts == [] and result.missing_artifacts == []
+    assert not (result.dir / "artifacts").exists()
+
+
+def test_artifacts_extract_files_and_folders_and_report_missing(local_agent: Agent,
+                                                               tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    (repo / "docs" / "guide.md").write_text("guide")
+    agent = local_agent.with_(workspace=repo, artifacts=["out.txt", "docs/", "nope.md"])
+    result = agent.run("write:out.txt", tmp_path / "run")
+    assert result.ok, result.error
+    assert result.artifacts == ["out.txt", "docs"]
+    assert result.missing_artifacts == ["nope.md"]
+    assert (result.dir / "artifacts/out.txt").read_text() == "written\n"
+    assert (result.dir / "artifacts/docs/guide.md").read_text() == "guide"
+    assert Result.load(result.dir).missing_artifacts == ["nope.md"]
+
+
+def test_all_artifacts_are_the_files_written_this_turn(fake_claude: Path, tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("untouched")
+    agent = Agent(harness="claude", options={"bin": str(fake_claude)}, workspace=repo,
+                  artifacts="all", sandbox=Sandbox(backend="local"))
+    with agent.session(tmp_path / "chat") as chat:
+        first = chat.send("write:a.txt")
+        second = chat.send("write:b.txt")
+    assert first.artifacts == ["a.txt"] and second.artifacts == ["b.txt"]
+    assert (second.dir / "artifacts/b.txt").read_text() == "written\n"
+    assert not (second.dir / "artifacts/README.md").exists()
+
+
+def test_openshell_extracts_artifacts_and_reports_missing(openshell, local_agent: Agent,
+                                                          tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "README.md").write_text("untouched")
+    sandbox = Sandbox(bin=openshell.bin, image="base")
+    agent = local_agent.with_(workspace=repo, sandbox=sandbox, artifacts=["out.txt", "gone.txt"])
+    result = agent.run("write:out.txt", tmp_path / "run")
+    assert result.ok, result.error
+    assert (result.artifacts, result.missing_artifacts) == (["out.txt"], ["gone.txt"])
+    assert (result.dir / "artifacts/out.txt").read_text() == "written\n"
+
+    every = agent.with_(artifacts=["all"]).run("write:new.txt", tmp_path / "run2")
+    assert every.ok, every.error
+    assert every.artifacts == ["new.txt"] and every.missing_artifacts == []
+
+
+@pytest.mark.parametrize("raw, expected", [
+    (None, ()), ("out.txt", ("out.txt",)), (["a", "b", "a"], ("a", "b")), ("all", ("all",)),
+])
+def test_artifacts_accept_a_path_a_list_or_all(raw, expected) -> None:
+    assert Agent(harness="claude", artifacts=raw).artifacts == expected
+
+
+def test_artifacts_reject_escaping_paths() -> None:
+    with pytest.raises(ValueError, match=r"'\.\.'"):
+        Agent(harness="claude", artifacts=["../secret"])

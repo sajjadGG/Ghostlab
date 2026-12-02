@@ -180,6 +180,29 @@ def test_agent_params_accept_paths_mappings_and_overrides(tmp_path: Path) -> Non
     assert "needs parameter 'missing'" in report.failures[0]["error"]
 
 
+def test_agent_sets_resolve_by_label_and_key_the_checkpoint(tmp_path: Path) -> None:
+    config = tmp_path / "w.yaml"
+    config.write_text("harness: claude\nmodel: sonnet\n")
+    seen = {}
+
+    @stage
+    def inspect(ctx, item):
+        seen.update(ctx.agents("subjects"), listed=ctx.agents("listed"))
+        return item
+
+    params = {"subjects": {"a": Agent(name="x", harness="codex"), "b": str(config)},
+              "listed": [{"harness": "copilot"}, str(config)]}
+    report = Pipeline("sets", [inspect], params=params).run([1], run_dir=tmp_path / "run", log=quiet)
+    assert report.ok and (seen["a"].harness, seen["b"].model) == ("codex", "sonnet")
+    assert list(seen["listed"]) == ["listed-1", "w"]
+    job = json.loads((tmp_path / "run" / "job.json").read_text())
+    assert job["params"]["subjects"]["a"]["harness"] == "codex"
+
+    params["subjects"]["a"] = Agent(name="x", harness="claude")  # a changed agent recomputes
+    Pipeline("sets", [inspect], params=params).run(run_dir=tmp_path / "run", log=quiet)
+    assert seen["a"].harness == "claude"
+
+
 def test_inputs_without_ids_get_stable_hash_keys(tmp_path: Path) -> None:
     @stage
     def keep(ctx, item):

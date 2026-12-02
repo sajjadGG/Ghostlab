@@ -1,0 +1,9 @@
+# Haiku in Claude Code, with no tools (so no web search) and no user settings,
+# hooks, or plugins. Claude Code's `haiku` alias is Haiku 5.5.
+harness: claude
+model: claude-haiku-5-5
+instruction_files: [instructions.md]
+options:
+  extra_args: ["--tools", "", "--setting-sources", "project"]
+timeout: 180
+sandbox: local

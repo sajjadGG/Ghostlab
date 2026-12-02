@@ -1,0 +1,12 @@
+# gpt-6-luna in Codex: read-only, with web search, hooks, plugins, and apps off.
+# The reasoning effort is pinned so ~/.codex/config.toml does not choose it.
+harness: codex
+model: gpt-6-luna
+instruction_files: [instructions.md]
+options:
+  sandbox_mode: read-only
+  reasoning_effort: medium
+  extra_args: ["--disable", "hooks", "--disable", "plugins", "--disable", "apps",
+               "-c", 'web_search="disabled"']
+timeout: 240
+sandbox: local

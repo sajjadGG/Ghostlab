@@ -7,6 +7,8 @@ session layer never cares which one it has:
 * ``inside(path)`` — where a host path is visible to the agent.
 * ``run(argv, stdin=, env=, timeout=)`` — one harness invocation.
 * ``fetch(path, dest)`` — copy a workspace file out before teardown.
+* ``mark()`` / ``changed()`` — the workspace files created or modified since
+  the last mark, so a turn can extract everything the agent wrote.
 
 The workspace is always a copy, so parallel items never share edits and the
 caller's directory is never touched. Its path never names the job or item. OpenShell is the default; ``local`` must
@@ -27,6 +29,12 @@ from typing import Any, Mapping, Protocol, Sequence
 SANDBOX_ROOT = "/sandbox"
 MCP_ROOT = "/sandbox/mcp"
 AGENT_ROOT = "/sandbox/agent"
+# The `artifacts` entry meaning "every file the agent created or changed".
+ALL_ARTIFACTS = "all"
+# Raised by ``fetch`` when the path does not exist (as opposed to a failed copy).
+PATH_MISSING = "sandbox_path_missing"
+# Touched at the start of a turn; `find -newer` lists what the agent wrote after it.
+TURN_MARKER = f"{SANDBOX_ROOT}/.ghostlab-turn"
 
 
 class SandboxError(RuntimeError):
@@ -119,6 +127,8 @@ class Box(Protocol):
     def run(self, argv: Sequence[str], *, stdin: str | None, env: Mapping[str, str],
             timeout: int) -> Completed: ...
     def fetch(self, path: str, dest: Path) -> None: ...
+    def mark(self) -> None: ...
+    def changed(self) -> list[str]: ...
     def close(self) -> None: ...
 
 
@@ -156,6 +166,7 @@ class LocalBox:
         self.run_dir = run_dir
         self.path: Path | None = None
         self.workdir = ""
+        self._snapshot: dict[str, tuple[int, int]] = {}
 
     def start(self) -> None:
         if self.path is not None:
@@ -178,13 +189,30 @@ class LocalBox:
 
     def fetch(self, path: str, dest: Path) -> None:
         source = Path(self.workdir) / path
-        if not source.exists():
-            raise SandboxError("sandbox_download_failed", f"no such file in workspace: {path}")
+        if not source.exists() and not source.is_symlink():
+            raise SandboxError(PATH_MISSING, f"no such file in workspace: {path}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         if source.is_dir():
             shutil.copytree(source, dest, symlinks=True, dirs_exist_ok=True)
         else:
             shutil.copy2(source, dest)
+
+    def _files(self) -> dict[str, tuple[int, int]]:
+        root = Path(self.workdir)
+        found: dict[str, tuple[int, int]] = {}
+        for folder, _, names in os.walk(root):
+            for name in names:
+                path = Path(folder) / name
+                stat = path.lstat()
+                found[path.relative_to(root).as_posix()] = (stat.st_mtime_ns, stat.st_size)
+        return found
+
+    def mark(self) -> None:
+        self._snapshot = self._files()
+
+    def changed(self) -> list[str]:
+        return sorted(path for path, stamp in self._files().items()
+                      if self._snapshot.get(path) != stamp)
 
     def close(self) -> None:
         if self.path is None:
@@ -431,7 +459,21 @@ class OpenShellBox:
         done = self._call([self.binary, "sandbox", "download", self.name, remote, str(dest)],
                           check=False)
         if done.exit_code != 0:
-            raise SandboxError("sandbox_download_failed", (done.stderr or done.stdout).strip())
+            probe = self._exec(["/bin/sh", "-c", 'test -e "$1" || test -L "$1"', "sh", remote],
+                               stdin=None, env={}, timeout=30)
+            kind = PATH_MISSING if probe.exit_code == 1 else "sandbox_download_failed"
+            raise SandboxError(kind, (done.stderr or done.stdout).strip() or remote)
+
+    def mark(self) -> None:
+        self._exec(["/bin/sh", "-c", 'touch "$1"', "sh", TURN_MARKER], stdin=None, env={},
+                   timeout=30, check=True)
+
+    def changed(self) -> list[str]:
+        done = self._exec(["/bin/sh", "-c", 'find . -type f -newer "$1"', "sh", TURN_MARKER],
+                          stdin=None, env={}, timeout=120, check=True)
+        paths = {line[2:] if line.startswith("./") else line
+                 for line in done.stdout.splitlines() if line.strip()}
+        return sorted(p for p in paths if f"{self.workdir}/{p}" != TURN_MARKER)
 
     def close(self) -> None:
         if not self.created:

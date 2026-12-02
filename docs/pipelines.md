@@ -46,7 +46,8 @@ and nothing downstream sees it.
 | --- | --- |
 | `ctx.run(agent, prompt, check=True, collect=())` | one agent task, cached (see below); raises `AgentError` unless it completes, when `check` is set |
 | `ctx.session(agent)` | a multi-turn `Session`, as a context manager |
-| `ctx.agent(name, **overrides)` | the agent passed as parameter `name`: an `Agent`, a config path, or an inline mapping |
+| `ctx.agent(name, **overrides)` | the agent passed as parameter `name`: an `Agent`, a config path, or an inline mapping. E.g. `ctx.agent("writer", artifacts=["report.md"])` extracts the file into each call's `turn-1/artifacts/` and lists it in `result.missing_artifacts` if the agent did not write it |
+| `ctx.agents(name)` | several agents passed as parameter `name`, by label: a `{label: config}` mapping, or a list labelled by agent name. Use it to run the same items against several models or harnesses |
 | `ctx.params` | the pipeline parameters (defaults merged with run-time ones) |
 | `ctx.dir` | this item's directory, for any artifacts the stage writes |
 | `ctx.key`, `ctx.stage`, `ctx.log(msg)` | identity and logging |
@@ -116,6 +117,11 @@ item is keyed `all`.
   describe each MCP with an agent that has it attached, generate scenarios
   (fan-out), run emulated-user conversations against the agent under test and
   judge them, then gather a report.
+- [`examples/llm-visibility/pipeline.py`](https://github.com/sajjadGG/Ghostlab/blob/main/examples/llm-visibility/pipeline.py):
+  generate a business's likely customers and the queries they would ask an LLM
+  (two fan-outs), send every query to several model/harness pairs (`ctx.agents`),
+  grade whether each recommended the business, and report how diverse the
+  answers are within and across agents.
 - [`examples/batch-label/pipeline.py`](https://github.com/sajjadGG/Ghostlab/blob/main/examples/batch-label/pipeline.py):
   label tickets eight at a time and validate each answer, so a bad label fails
   the item and is retried.

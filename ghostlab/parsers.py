@@ -93,6 +93,13 @@ def parse_codex(stream: str, servers: Sequence[str] = ()) -> Parsed:
                 })
                 if item.get("status") == "failed":
                     _fail(record, item.get("aggregated_output"))
+            elif item.get("type") == "web_search":
+                action = item.get("action") if isinstance(item.get("action"), dict) else {}
+                _append(out.builtin_calls, {
+                    "server": "builtin", "tool": "web_search", "status": "completed",
+                    "arguments": {**action, "query": item.get("query") or action.get("query") or ""},
+                    "result": item.get("results"), "error": None,
+                })
     out.message = "\n".join(messages).strip()
     return out
 

@@ -1,0 +1,12 @@
+# Grok in Copilot CLI. Grok reaches for read-only tools Copilot runs without
+# approval (session_store_sql over past sessions, glob, bash, task sub-agents),
+# so only web_fetch is offered: its search attempts are recorded, then denied.
+harness: copilot
+model: grok-4.7
+instruction_files: [instructions.md]
+options:
+  allow_all_tools: false
+  no_custom_instructions: true
+  available_tools: [web_fetch]
+timeout: 240
+sandbox: local

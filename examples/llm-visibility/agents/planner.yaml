@@ -1,0 +1,10 @@
+# Invents customer personas and their queries, and grades the answers.
+# Copilot CLI with every tool off: it only writes text.
+name: planner
+harness: copilot
+model: claude-sonnet-5
+options:
+  allow_all_tools: false        # tools would need approval, which headless runs deny
+  no_custom_instructions: true  # ignore AGENTS.md / copilot-instructions in the cwd
+timeout: 300
+sandbox: local                  # Copilot's host login; use openshell + a provider to isolate it

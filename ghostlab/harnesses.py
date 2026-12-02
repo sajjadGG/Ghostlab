@@ -229,6 +229,7 @@ _COPILOT_FLAGS = {
 _COPILOT_REPEATED = {
     "add_dirs": "--add-dir", "allow_tools": "--allow-tool", "deny_tools": "--deny-tool",
     "allow_urls": "--allow-url", "deny_urls": "--deny-url", "plugin_dirs": "--plugin-dir",
+    "available_tools": "--available-tools", "excluded_tools": "--excluded-tools",
 }
 
 
