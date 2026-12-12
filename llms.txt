@@ -11,11 +11,12 @@ The package and CLI are both `ghostlab`. Runtime dependencies are PyYAML and jso
 - [parsers.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/parsers.py): each harness's JSONL stream → message, MCP/built-in tool calls, errors, session id.
 - [sandbox.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/sandbox.py): `Sandbox` config and the two boxes — `LocalBox` and `OpenShellBox` (create, upload, exec, fetch, delete).
 - [session.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/session.py): `Session` (multi-turn, resumes the harness session) and `Result` with classified statuses.
-- [_openai.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/_openai.py): stdlib-only Chat Completions tool loop for local and hosted models; explicit workspace-tool permissions.
+- [batch.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/batch.py): concurrent rollout groups with per-sample Results, native `n`, and an in-process local tool-free fast path.
+- [_openai.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/_openai.py): stdlib-only Chat Completions tool loop; sampling/extra_body controls, reasoning_content, native vLLM token traces, and explicit workspace-tool permissions.
 - [traces.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/traces.py): validated optional `TokenTrace` (`token_ids`, `logprobs`, `assistant_mask`); no retokenized or fabricated rollout data.
 - [contracts.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/contracts.py): optional artifact JSON Schema validation without network reference retrieval.
 - [pipeline.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/pipeline.py): `stage`, `Pipeline`, `Context` — map / fan-out / gather stages, item checkpoints, per-call caching, resume.
-- [cli.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/cli.py): `ghostlab exec`, `run`, `status`.
+- [cli.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/cli.py): `ghostlab exec` (including repeatable `--option`), `batch` (JSONL rollouts), `run`, `status`.
 
 ## Docs
 

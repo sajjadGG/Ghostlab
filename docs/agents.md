@@ -101,6 +101,7 @@ the existing cache keys include their paths, not their contents.
 | `status` | `completed`, `agent_error`, `timed_out`, `model_unavailable`, `sandbox_error`, `harness_error`, `output_contract_failed` |
 | `ok` | `status == "completed"` |
 | `answer` | the agent's final message |
+| `reasoning_content` | optional OpenAI-compatible reasoning text, kept separate from the answer |
 | `json()` | the JSON value in the answer (tolerates prose and code fences) |
 | `check()` | returns the result, or raises `AgentError` if it did not complete |
 | `tool_calls` / `builtin_calls` | MCP calls and built-in tool calls: server, tool, status, arguments, result, error |
@@ -194,7 +195,7 @@ API runner uses the documented options instead.
 | `copilot` | `copilot --output-format json --prompt` | `--additional-mcp-config` | `agent`, `reasoning_effort`, `mode`, `allow_all`, `allow_all_tools`, `allow_tools`, `deny_tools`, `available_tools`, `excluded_tools`, `add_dirs`, `allow_urls`, `deny_urls`, `plugin_dirs`, ... |
 | `opencode` | `opencode run --format json` | its own config (`OPENCODE_CONFIG_CONTENT`) | `default_agent`, `config` (merged into `opencode.json`) |
 | `command` | `options.command` | — | `command` (argv), `prompt` (`stdin` or `arg`), `output` (`text`, or a harness name to parse its stream) |
-| `openai-compatible` | bundled Python HTTP/tool runner | not supported; fails explicitly if configured | `base_url`, `api_key_env`, `tools`, `max_turns`, `max_tokens`, `request_timeout`, `temperature` |
+| `openai-compatible` | bundled Python HTTP/tool runner | not supported; fails explicitly if configured | `base_url`, `api_key_env`, `tools`, `max_turns`, `max_tokens`, `request_timeout`, `temperature`, `seed`, `top_p`, `logprobs`, `extra_body` |
 
 Codex reads `Bearer ${VAR}` and `${VAR}` headers from the environment itself,
 so those secrets never appear in its argv. OpenCode denies `bash`, `edit`, and
@@ -225,6 +226,19 @@ secret; it is forwarded into OpenShell when configured. Credentials in URLs
 are rejected, and HTTP redirects are not followed. `temperature` is omitted
 unless explicitly set.
 
+Sampling options are forwarded only when supplied: `temperature` is between
+0 and 2, `seed` is an integer, `top_p` is greater than 0 and at most 1, and
+`logprobs` is a boolean. `extra_body` is a JSON mapping merged into the request,
+not sent as a nested `extra_body` field. It accepts provider-specific settings
+such as `chat_template_kwargs` and `return_token_ids`, but cannot override
+managed fields: `model`, `messages`, `tools`, `tool_choice`, `stream`, `n`,
+`max_tokens`, `temperature`, `seed`, `top_p`, or `logprobs`.
+
+`message.reasoning_content`, when present, is saved in the event stream,
+conversation history, and `result.reasoning_content`, without changing
+`result.answer`. Multiple reasoning messages within a tool turn are joined
+with blank lines. Reasoning-only responses are supported.
+
 Only `read_file` and `list_files` are enabled by default. `tools: []` disables
 tools. `write_file` and `run_command` require explicit opt-in. File tools reject
 paths (including symlinks) escaping the private workspace. Shell commands
@@ -240,12 +254,41 @@ is excluded from extracted artifacts. HTTP/provider outages are
 request or token budget is `agent_error`, not a successful truncated answer.
 The agent's overall timeout still bounds the entire tool loop.
 
-With `token_trace: true`, a backend may return a nonstandard `token_trace`
-object on its final response using the schema above. It must describe the
-**complete current turn**, including tool observations, with exact IDs and
-masks supplied by the backend. Ordinary Chat Completions `logprobs` do not
-include enough information to reconstruct that trace and are never converted
-into synthetic token IDs.
+For stock vLLM token traces, enable `token_trace` and request both sampled
+log probabilities and actual token IDs:
+
+```yaml
+token_trace: true
+options:
+  base_url: http://localhost:8000/v1
+  tools: []
+  logprobs: true
+  extra_body:
+    return_token_ids: true
+    chat_template_kwargs: {enable_thinking: false}
+```
+
+Ghostlab combines response-level `prompt_token_ids`, the selected choice's
+`token_ids`, and `logprobs.content[*].logprob`. Prompt tokens receive `false`
+masks and ignored `0.0` scores; generated tokens receive `true` masks and the
+actual sampled scores. Missing data leaves the trace absent. Inconsistent
+token/score counts fail explicitly. For tool loops, each subsequent prompt
+must extend the previous exact token sequence; missing data leaves the trace
+absent, and rewritten prefixes fail rather than guessing an alignment.
+Truncated generations retain available traces and remain `agent_error`.
+
+A backend may instead return a nonstandard top-level `token_trace` object on
+its final response using the schema above. This takes priority for single-sample
+requests and must describe the **complete current turn**, including tool
+observations, with exact IDs and masks supplied by the backend. A top-level
+trace is ambiguous with native `n > 1` and fails explicitly when capture is
+enabled; use vLLM's per-choice token data instead. Ordinary Chat Completions
+log probabilities without actual token IDs are never retokenized.
+
+Use [`ghostlab batch`](cli.md#ghostlab-batch) for concurrent rollout groups
+and provider-native `n` sampling without a pipeline file. The local, tool-free
+fast path runs requests in the host Python process; OpenShell still executes
+the model client inside its sandbox.
 
 ### Web search
 

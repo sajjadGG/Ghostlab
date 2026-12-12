@@ -20,7 +20,7 @@ from .sandbox import Sandbox, SandboxError
 from .session import AgentError, Result, Session
 from .traces import TokenTrace
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 __all__ = [
     "MCP", "Agent", "AgentError", "ConfigError", "Context", "Pipeline", "Result",

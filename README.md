@@ -60,9 +60,32 @@ and `output_schema` (artifact path to JSON Schema file). See the
 Local Ollama, LM Studio, llama.cpp, and vLLM servers work through
 `harness: openai-compatible` with `options.base_url` and a model name; no coding
 CLI is needed. Start from [the native API example](examples/agents/openai-compatible.yaml).
-For training consumers, `token_trace: true` captures producer-supplied exact
-token traces, while structured failure fields distinguish setup errors from
+For training consumers, `token_trace: true` captures exact token traces,
+including stock vLLM token IDs and sampled log probabilities, while structured failure fields distinguish setup errors from
 execution/resource failures without guessing that every SIGKILL was OOM.
+
+## Batch rollouts
+
+Use [the vLLM rollout config](examples/agents/vllm-rollout.yaml) for tool-free
+sampling with exact token traces:
+
+```bash
+printf '%s\n' '{"prompt":"Solve 2x + 3 = 11","n":8,"options":{"seed":3}}' > requests.jsonl
+ghostlab batch --agent examples/agents/vllm-rollout.yaml \
+  --input requests.jsonl --concurrency 16 > results.jsonl
+
+ghostlab exec --agent examples/agents/vllm-rollout.yaml "Solve 2x + 3 = 11" \
+  --option base_url=http://localhost:8000/v1 --option temperature=0.7 --option seed=3 --json
+```
+
+Local, tool-free batches use one Python process and provider-native `n`,
+with a separate persisted `Result` and trace for each sample. OpenShell
+requests stay inside their sandbox; custom interpreters and runtime
+environments retain process isolation. Sampling options and provider
+`extra_body` fields can be overridden per group, and `reasoning_content`
+is preserved separately from the final answer. See the
+[batch CLI reference](docs/cli.md#ghostlab-batch) for input, concurrency,
+directory, timeout, and failure semantics.
 
 ## Compose a pipeline
 

@@ -458,7 +458,8 @@ class OpenAICompatible(Harness):
         binary = self.bin(agent, sandboxed) if sandboxed else str(agent.options.get("bin") or sys.executable)
         argv = [binary, inside(Path(__file__).with_name("_openai.py")),
                 "--config", json.dumps(config), "--state", f"{workdir}/{state}"]
-        return Invocation(argv, env=env, parser=self.name, private_paths=(state,))
+        return Invocation(argv, env=env, parser=self.name,
+                          private_paths=(state, state[:-5] + "-sample-*.json"))
 
     def agent_files(self, agent):
         return [Path(__file__).with_name("_openai.py")]
