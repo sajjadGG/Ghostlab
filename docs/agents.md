@@ -229,9 +229,10 @@ Only `read_file` and `list_files` are enabled by default. `tools: []` disables
 tools. `write_file` and `run_command` require explicit opt-in. File tools reject
 paths (including symlinks) escaping the private workspace. Shell commands
 have the authority of the execution backend: they are **not** confined by the
-file-tool path checks. Use OpenShell for untrusted models. Tool output is
-bounded and indicates truncation; failures remain visible in `builtin_calls`
-and in the next model request.
+file-tool path checks. Use OpenShell for untrusted models. Command output is
+limited to 64 KiB, file reads to 65,536 characters, and directory listings to
+200 entries, with explicit truncation indicators. Failures remain visible in
+`builtin_calls` and in the next model request.
 
 Completed conversations resume across `session.send()` calls. Internal history
 is excluded from extracted artifacts. HTTP/provider outages are
@@ -325,6 +326,9 @@ defaulting to port 443); their actual ports are preserved, and only those
 host/port pairs are added.
 
 OpenAI-compatible runs generate egress for their configured API endpoint.
+Interpreter rules cover versioned Python 3 executables in `/usr/bin` and
+`/usr/local/bin`, because OpenShell identifies real executable paths rather
+than symlink names. Other interpreter locations need a custom policy.
 Local/private IPs and local hostnames require `sandbox.egress_endpoints` or a
 custom `sandbox.policy`. For a host model server reachable at port 11434:
 

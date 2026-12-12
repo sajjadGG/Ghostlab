@@ -103,3 +103,10 @@ OOM evidence; consult `oom_killed` and `resource_error`. With
 
 A failed pipeline item keeps its traceback in `<NN-stage>/<key>/item.json` and
 the traces of failed attempts under `attempts/N/`.
+
+## Learnings
+
+OpenShell network rules match real executable paths, not symlink names.
+For interpreters, use versioned paths or narrow image-directory globs such
+as `/usr/bin/python3*`; see the
+[upstream network rules](https://github.com/NVIDIA/OpenShell/blob/main/docs/how-it-works/policies/network-rules.mdx).

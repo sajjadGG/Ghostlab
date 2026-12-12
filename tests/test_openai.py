@@ -191,3 +191,18 @@ def test_native_conversation_state_cannot_follow_a_workspace_symlink(api, tmp_pa
     assert result.status == "harness_error"
     assert "state path must not be a symlink" in result.error
     assert list(outside.iterdir()) == [] and api.requests == []
+
+
+@pytest.mark.parametrize("size", [65536, 65537])
+def test_command_output_reports_the_exact_truncation_boundary(api, tmp_path, size):
+    api.replies.extend([
+        response(calls=[call("run_command", {"command": f"printf '%{size}s' ''"})], finish="tool_calls"),
+        response("done"),
+    ])
+    result = configured(api, options={"base_url": api.url, "tools": ["run_command"]}).run(
+        "go", tmp_path / "run"
+    )
+    assert result.ok, result.error
+    output = result.builtin_calls[0]["result"]
+    assert len(output["output"]) == 65536
+    assert output["truncated"] is (size > 65536)

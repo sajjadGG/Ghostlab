@@ -480,7 +480,7 @@ class OpenAICompatible(Harness):
                 "local/private model endpoints require sandbox.egress_endpoints or sandbox.policy; "
                 "localhost inside OpenShell refers to the sandbox, not the host",
             )
-        return [url, *agent.sandbox.egress_endpoints], ["/usr/bin/python3", "/usr/local/bin/python3"]
+        return [url, *agent.sandbox.egress_endpoints], ["/usr/bin/python3*", "/usr/local/bin/python3*"]
 
 
 class Command(Harness):

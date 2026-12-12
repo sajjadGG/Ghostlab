@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import pytest
@@ -209,7 +210,10 @@ def test_native_harness_requires_opt_in_for_local_sandbox_endpoints(monkeypatch)
     with pytest.raises(SandboxError, match="local/private"):
         HARNESSES["openai-compatible"].egress(native)
     native = native.with_(sandbox=Sandbox(egress_endpoints=["http://127.0.0.1:8000"]))
-    assert HARNESSES["openai-compatible"].egress(native)[0][0] == "http://127.0.0.1:8000/v1"
+    endpoints, binaries = HARNESSES["openai-compatible"].egress(native)
+    assert endpoints[0] == "http://127.0.0.1:8000/v1"
+    for executable in ("/usr/bin/python3.12", "/usr/local/bin/python3.13"):
+        assert any(fnmatchcase(executable, pattern) for pattern in binaries)
     monkeypatch.setenv("MODEL_KEY", "test-only-secret")
     invocation = build(native)
     assert invocation.env["MODEL_KEY"] == "test-only-secret"
