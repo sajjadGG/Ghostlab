@@ -22,6 +22,7 @@ class Parsed:
     errors: list[str] = field(default_factory=list)
     session_id: str = ""
     failure_kind: str = ""
+    reasoning_content: str = ""
 
 
 def classify_tool_failure(error: Any) -> str:
@@ -276,6 +277,10 @@ def parse_openai(stream: str, servers: Sequence[str] = ()) -> Parsed:
         elif kind == "result":
             out.message = str(event.get("answer") or "")
             finished = True
+        elif kind == "reasoning":
+            reasoning = str(event.get("content") or "")
+            if reasoning:
+                out.reasoning_content += ("\n\n" if out.reasoning_content else "") + reasoning
         elif kind == "error":
             out.errors.append(str(event.get("message") or "OpenAI-compatible runner failed"))
             out.failure_kind = str(event.get("kind") or "harness_error")

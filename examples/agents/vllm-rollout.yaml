@@ -1,0 +1,15 @@
+name: rollout
+harness: openai-compatible
+model: Qwen/Qwen3-0.6B
+sandbox: local
+token_trace: true
+options:
+  base_url: http://localhost:8000/v1
+  tools: []
+  temperature: 0.7
+  top_p: 0.9
+  max_tokens: 512
+  logprobs: true
+  extra_body:
+    return_token_ids: true
+    chat_template_kwargs: {enable_thinking: false}

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -60,3 +63,46 @@ def calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     path = tmp_path / "agent-calls.txt"
     monkeypatch.setenv("FAKE_CALLS", str(path))
     return lambda: path.read_text().splitlines() if path.exists() else []
+
+
+@pytest.fixture
+def api():
+    replies = []
+    requests = []
+    lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with lock:
+                requests.append({"path": self.path, "body": body, "headers": dict(self.headers)})
+                reply = replies.pop(0) if replies else (500, {"error": "unexpected request"}, {})
+            status, payload, headers = reply(body) if callable(reply) else reply
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            for name, value in headers.items():
+                self.send_header(name, value)
+            self.end_headers()
+            try:
+                if callable(payload):
+                    payload(self.wfile)
+                else:
+                    data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+                    self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # timeout tests deliberately disconnect before the response
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+    thread.start()
+    try:
+        yield SimpleNamespace(url=f"http://127.0.0.1:{server.server_port}/v1",
+                              replies=replies, requests=requests)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        assert not thread.is_alive()

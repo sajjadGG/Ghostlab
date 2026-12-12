@@ -1,48 +1,12 @@
 from __future__ import annotations
 
 import json
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from ghostlab import Agent, Result, Sandbox
-
-
-@pytest.fixture
-def api():
-    replies = []
-    requests = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            requests.append({"path": self.path, "body": body, "headers": dict(self.headers)})
-            status, payload, headers = replies.pop(0) if replies else (500, {"error": "unexpected request"}, {})
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            for name, value in headers.items():
-                self.send_header(name, value)
-            self.end_headers()
-            data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
-            self.wfile.write(data)
-
-        def log_message(self, *args):
-            pass
-
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
-    thread.start()
-    try:
-        yield SimpleNamespace(url=f"http://127.0.0.1:{server.server_port}/v1",
-                              replies=replies, requests=requests)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-        assert not thread.is_alive()
+from ghostlab import Agent, ConfigError, Result, Sandbox
+from ghostlab.cli import main
 
 
 def response(content="", *, calls=(), finish="stop", **extra):
@@ -206,3 +170,147 @@ def test_command_output_reports_the_exact_truncation_boundary(api, tmp_path, siz
     output = result.builtin_calls[0]["result"]
     assert len(output["output"]) == 65536
     assert output["truncated"] is (size > 65536)
+
+
+def test_sampling_extras_and_reasoning_survive_the_native_round_trip(api, tmp_path):
+    reply = response("42")
+    reply[1]["choices"][0]["message"]["reasoning_content"] = "Check the arithmetic."
+    api.replies.append(reply)
+    result = configured(api, options={
+        "base_url": api.url, "tools": [], "seed": 3, "top_p": 0.9, "logprobs": True,
+        "extra_body": {"chat_template_kwargs": {"enable_thinking": False}, "return_token_ids": True},
+    }).run("calculate", tmp_path / "run")
+    assert result.ok, result.error
+    assert result.answer == "42" and result.reasoning_content == "Check the arithmetic."
+    assert Result.load(result.dir).reasoning_content == result.reasoning_content
+    body = api.requests[0]["body"]
+    assert (body["seed"], body["top_p"], body["logprobs"]) == (3, 0.9, True)
+    assert body["chat_template_kwargs"] == {"enable_thinking": False}
+    assert body["return_token_ids"] is True and "extra_body" not in body
+    assert "Check the arithmetic." in (result.dir / "stdout.txt").read_text()
+
+
+def test_vllm_token_ids_and_sampled_logprobs_form_an_exact_trace(api, tmp_path):
+    reply = response("42", prompt_token_ids=[7, 11])
+    reply[1]["choices"][0].update(
+        token_ids=[7001, 8002],
+        logprobs={"content": [{"token": "4", "logprob": -0.25}, {"token": "2", "logprob": -1.5}]},
+    )
+    api.replies.append(reply)
+    result = configured(api, token_trace=True).run("calculate", tmp_path / "run")
+    assert result.ok, result.error
+    trace = result.load_token_trace()
+    assert trace is not None
+    assert trace.to_dict() == {
+        "token_ids": [7, 11, 7001, 8002],
+        "logprobs": [0.0, 0.0, -0.25, -1.5],
+        "assistant_mask": [False, False, True, True],
+    }
+
+
+def test_exec_option_overrides_merge_with_the_agent_options(api, tmp_path, capsys):
+    config = tmp_path / "agent.json"
+    config.write_text(json.dumps(configured(api, options={
+        "base_url": "http://127.0.0.1:1/v1", "tools": [], "max_tokens": 8,
+    }).to_dict()))
+    api.replies.append(response("42"))
+    code = main([
+        "exec", "--agent", str(config), "calculate", "--json",
+        "--run-dir", str(tmp_path / "run"), "--option", f"base_url={api.url}",
+        "--option", "temperature=0.7", "--option", "seed=3", "--option", "max_tokens=512",
+    ])
+    assert code == 0
+    assert json.loads(capsys.readouterr().out)["answer"] == "42"
+    body = api.requests[0]["body"]
+    assert (body["temperature"], body["seed"], body["max_tokens"]) == (0.7, 3, 512)
+    assert "tools" not in body
+
+
+@pytest.mark.parametrize("option", [
+    {"seed": True}, {"top_p": 0}, {"top_p": 1.1}, {"logprobs": 1},
+    {"extra_body": []}, {"extra_body": {"model": "other"}},
+    {"extra_body": {"n": 8}}, {"extra_body": {"value": float("nan")}},
+])
+def test_invalid_sampling_and_protocol_overrides_are_rejected(api, option):
+    with pytest.raises(ConfigError, match=f"options.{next(iter(option))}"):
+        configured(api, options={"base_url": api.url, **option})
+    assert api.requests == []
+
+
+def test_reasoning_is_preserved_across_tool_calls_and_reasoning_only_responses(api, tmp_path):
+    replies = [
+        response(calls=[call("list_files", {})], finish="tool_calls"),
+        response("done"), response(None),
+    ]
+    for reply, reasoning in zip(replies, ("Plan.", "Check.", "Remembered.")):
+        reply[1]["choices"][0]["message"]["reasoning_content"] = reasoning
+    api.replies.extend(replies)
+    with configured(api).session(tmp_path / "run") as session:
+        first = session.send("go")
+        second = session.send("recall")
+    assert first.ok and second.ok
+    assert first.reasoning_content == "Plan.\n\nCheck."
+    assert second.reasoning_content == "Remembered." and second.answer == ""
+    history = api.requests[2]["body"]["messages"]
+    assert [message["reasoning_content"] for message in history if message["role"] == "assistant"] == [
+        "Plan.", "Check.",
+    ]
+
+
+@pytest.mark.parametrize("mode", ["aligned", "rewritten", "missing"])
+def test_native_tool_traces_require_an_exact_complete_prefix(api, tmp_path, mode):
+    first = response(calls=[call("list_files", {})], finish="tool_calls", prompt_token_ids=[7, 11])
+    first[1]["choices"][0].update(
+        token_ids=[20, 21], logprobs={"content": [{"logprob": -0.2}, {"logprob": -0.3}]},
+    )
+    prompt = [7, 11, 20, 21, 31, 32] if mode != "rewritten" else [99, 31, 32]
+    last = response("done", prompt_token_ids=prompt)
+    last[1]["choices"][0].update(token_ids=[40], logprobs={"content": [{"logprob": -0.4}]})
+    if mode == "missing":
+        first[1]["choices"][0].pop("logprobs")
+    api.replies.extend([first, last])
+    result = configured(api, token_trace=True).run("go", tmp_path / "run")
+    assert result.answer == "done" and len(api.requests) == 2
+    if mode == "aligned":
+        assert result.ok
+        assert result.load_token_trace().to_dict() == {
+            "token_ids": [7, 11, 20, 21, 31, 32, 40],
+            "logprobs": [0.0, 0.0, -0.2, -0.3, 0.0, 0.0, -0.4],
+            "assistant_mask": [False, False, True, True, False, False, True],
+        }
+    elif mode == "rewritten":
+        assert result.status == "harness_error" and result.token_trace is None
+        assert "do not extend" in result.error
+    else:
+        assert result.ok and result.token_trace is None
+        assert "token data was missing" in (result.dir / "stdout.txt").read_text()
+
+
+@pytest.mark.parametrize("producer_trace", [False, True])
+def test_inconsistent_native_trace_fails_unless_a_complete_producer_trace_exists(
+    api, tmp_path, producer_trace,
+):
+    trace = {"token_ids": [1, 2], "logprobs": [0.0, -0.5], "assistant_mask": [False, True]}
+    reply = response("done", prompt_token_ids=[7, 11], **({"token_trace": trace} if producer_trace else {}))
+    reply[1]["choices"][0].update(token_ids=[20, 21], logprobs={"content": [{"logprob": -0.2}]})
+    api.replies.append(reply)
+    result = configured(api, token_trace=True).run("go", tmp_path / "run")
+    if producer_trace:
+        assert result.ok and result.load_token_trace().to_dict() == trace
+    else:
+        assert result.status == "harness_error" and result.token_trace is None
+        assert "2 token IDs but 1 sampled logprobs" in result.error
+
+
+def test_exec_applies_harness_and_option_overrides_together(api, tmp_path, capsys):
+    config = tmp_path / "agent.json"
+    config.write_text(json.dumps(Agent(harness="claude", sandbox="local").to_dict()))
+    api.replies.append(response("done"))
+    assert main([
+        "exec", "--agent", str(config), "go", "--harness", "openai-compatible", "--model", "test-model",
+        "--option", f"base_url={api.url}", "--option", "tools=[]", "--option", "logprobs=false",
+        "--option", 'extra_body={"chat_template_kwargs":{"enable_thinking":false}}',
+        "--run-dir", str(tmp_path / "run"), "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out)["answer"] == "done"
+    assert api.requests[0]["body"]["chat_template_kwargs"] == {"enable_thinking": False}

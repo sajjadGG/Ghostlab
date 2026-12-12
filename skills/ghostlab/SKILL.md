@@ -46,6 +46,46 @@ Optional controls include `web_search`, `sandbox.setup_commands`,
 [agent reference](https://sajjadgg.github.io/Ghostlab/agents/) for supported
 search modes, schema validation, and exact token-trace capture.
 
+Override harness settings without rewriting the config:
+
+```bash
+ghostlab exec --agent vllm.yaml "task" \
+  --option temperature=0.7 --option seed=3 --option max_tokens=512 --json
+```
+
+`--option KEY=VALUE` is repeatable, parses JSON values, and merges into the
+existing options. Native options include `seed`, `top_p`, `logprobs`, and
+provider-specific `extra_body`. Native reasoning is saved separately as
+`Result.reasoning_content`.
+
+## Tool-free rollout batches
+
+```bash
+ghostlab batch --agent vllm.yaml --input requests.jsonl --concurrency 16 > results.jsonl
+```
+
+Each input line has `prompt` and optional `model`, `run_dir`, `options`, and
+positive sample count `n`. For example:
+
+```json
+{"prompt":"Solve 2x + 3 = 11","n":8,"options":{"seed":3}}
+```
+
+With `openai-compatible` and `tools: []`, samples use one native `n` request
+per input group. Local mode uses an in-process fast path unless a custom
+interpreter or runtime environment requires a worker; OpenShell never bypasses
+its sandbox. Concurrency limits groups, not individual samples. Results are
+JSONL in input/sample order, with separate persisted traces under
+`<group>/sample-N/turn-1` (`<group>/turn-1` for one sample). Use fresh,
+non-overlapping group directories. Batch does not resume or retry.
+
+For stock vLLM, set `token_trace: true`, `options.logprobs: true`, and
+`options.extra_body: {return_token_ids: true}`. Trace construction uses actual
+prompt/completion IDs and sampled probabilities, never retokenized text.
+Add `chat_template_kwargs: {enable_thinking: false}` to `extra_body` when
+appropriate for Qwen3. Top-level option overrides are shallow, so replacing
+`extra_body` must retain any provider fields you still need.
+
 ## Many tasks: write a pipeline
 
 ```python

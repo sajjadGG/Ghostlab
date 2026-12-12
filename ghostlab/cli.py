@@ -1,4 +1,4 @@
-"""``ghostlab exec`` runs one agent task; ``ghostlab run`` runs a pipeline."""
+"""Run one agent task, a batch of rollouts, or a checkpointed pipeline."""
 from __future__ import annotations
 
 import argparse
@@ -44,6 +44,14 @@ def _parser() -> argparse.ArgumentParser:
                               "wrote. Replaces the agent's artifacts.")
     run_one.add_argument("--run-dir", type=Path, help="Where to keep the trace.")
     run_one.add_argument("--json", action="store_true", help="Print the full result as JSON.")
+    run_one.add_argument("--option", action="append", default=[], metavar="KEY=VALUE",
+                         help="Override a harness option; VALUE is parsed as JSON when it can be.")
+
+    batch = sub.add_parser("batch", help="Run concurrent rollout groups and print JSONL results.")
+    batch.add_argument("--agent", required=True, type=Path, help="Agent config (YAML/JSON).")
+    batch.add_argument("--input", required=True, type=Path, help="Rollout requests as JSONL, JSON, or YAML.")
+    batch.add_argument("--concurrency", type=int, default=8, help="Concurrent input groups (default: 8).")
+    batch.add_argument("--run-dir", type=Path, help="Parent of the per-request trace directories.")
 
     run_many = sub.add_parser("run", help="Run or resume a pipeline defined in Python.")
     run_many.add_argument("pipeline", help="FILE.py or FILE.py:NAME holding a Pipeline.")
@@ -77,7 +85,10 @@ def _exec(args: argparse.Namespace) -> int:
         overrides["workspace"] = args.workspace
     if args.artifact:
         overrides["artifacts"] = tuple(args.artifact)
-    agent = Agent.load(args.agent).with_(**overrides)
+    agent = Agent.load(args.agent)
+    if args.option:
+        overrides["options"] = {**agent.options, **_key_values(args.option, "--option")}
+    agent = agent.with_(**overrides)
     if args.sandbox or args.provider:
         agent = agent.with_(sandbox=dataclasses.replace(
             agent.sandbox, backend=args.sandbox or agent.sandbox.backend,
@@ -97,6 +108,18 @@ def _exec(args: argparse.Namespace) -> int:
         if result.missing_artifacts:
             print(f"missing artifacts: {', '.join(result.missing_artifacts)}", file=sys.stderr)
     return 0 if result.ok else 1
+
+
+def _batch(args: argparse.Namespace) -> int:
+    from .batch import run_batch
+
+    code = 0
+    for result in run_batch(Agent.load(args.agent), load_items(args.input),
+                            run_dir=args.run_dir, concurrency=args.concurrency):
+        print(json.dumps(result.to_dict()), flush=True)
+        if not result.ok:
+            code = 1
+    return code
 
 
 def load_pipeline(target: str) -> Pipeline:
@@ -125,17 +148,22 @@ def load_pipeline(target: str) -> Pipeline:
     return pipelines[0]
 
 
-def _params(args: argparse.Namespace) -> dict[str, Any]:
-    params: dict[str, Any] = dict(load_file(args.params) or {}) if args.params else {}
-    for pair in args.param:
+def _key_values(pairs: Sequence[str], flag: str) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    for pair in pairs:
         key, sep, value = pair.partition("=")
         if not sep:
-            raise ConfigError(f"--param expects KEY=VALUE, got {pair!r}")
+            raise ConfigError(f"{flag} expects KEY=VALUE, got {pair!r}")
         try:
-            params[key] = json.loads(value)
+            values[key] = json.loads(value)
         except json.JSONDecodeError:
-            params[key] = value
-    return params
+            values[key] = value
+    return values
+
+
+def _params(args: argparse.Namespace) -> dict[str, Any]:
+    params: dict[str, Any] = dict(load_file(args.params) or {}) if args.params else {}
+    return {**params, **_key_values(args.param, "--param")}
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -169,7 +197,7 @@ def _status(args: argparse.Namespace) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
-        return {"exec": _exec, "run": _run, "status": _status}[args.command](args)
+        return {"exec": _exec, "batch": _batch, "run": _run, "status": _status}[args.command](args)
     except (ConfigError, SandboxError, ValueError, OSError) as exc:
         print(f"ghostlab: {exc}", file=sys.stderr)
         return 2

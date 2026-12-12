@@ -14,11 +14,12 @@ infrastructure broke".
 """
 from __future__ import annotations
 
+import json
 import os
 import time
 import uuid
 import warnings
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
@@ -76,6 +77,7 @@ class Result:
     oom_killed: bool | None = None
     signal: int | None = None
     resource_error: str = ""
+    reasoning_content: str = ""
 
     @property
     def ok(self) -> bool:
@@ -98,7 +100,8 @@ class Result:
         data = {**asdict(self), "dir": str(self.dir)}
         if not self.output_errors:
             data.pop("output_errors")
-        for name in ("token_trace", "failure_kind", "failure_phase", "oom_killed", "signal", "resource_error"):
+        for name in ("token_trace", "failure_kind", "failure_phase", "oom_killed", "signal",
+                     "resource_error", "reasoning_content"):
             if data[name] is None or data[name] == "":
                 data.pop(name)
         return data
@@ -110,7 +113,7 @@ class Result:
 
 
 def _status(done: Completed, errors: Sequence[str]) -> str:
-    if done.timed_out:
+    if done.timed_out or done.failure_kind == "timed_out":
         return "timed_out"
     if done.failure_kind.startswith("sandbox_"):
         return "sandbox_error"
@@ -139,6 +142,34 @@ def _error(status: str, done: Completed, errors: Sequence[str]) -> str:
         return "; ".join(errors)[:500]
     lines = [line for line in done.stderr.strip().splitlines() if line.strip()]
     return lines[-1][:500] if lines else f"exit code {done.exit_code}"
+
+
+def _sample_outputs(done: Completed, samples: int) -> list[Completed]:
+    if samples == 1:
+        return [done]
+    streams: list[list[str]] = [[] for _ in range(samples)]
+    codes: list[int | None] = [None] * samples
+    for line in done.stdout.splitlines(keepends=True):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            event = None
+        index = event.get("sample") if isinstance(event, dict) else None
+        if type(index) is int and 0 <= index < samples:
+            streams[index].append(line)
+            if event.get("type") == "sample_end" and type(event.get("exit_code")) is int:
+                codes[index] = event["exit_code"]
+        else:
+            for stream in streams:
+                stream.append(line)
+    return [
+        # A completed choice is independent of failures in subsequent choices.
+        Completed(code, "".join(stream), done.stderr,
+                  oom_killed=False if done.oom_killed is False else None,
+                  resource_error=done.resource_error) if code is not None
+        else replace(done, stdout="".join(stream))
+        for stream, code in zip(streams, codes)
+    ]
 
 
 class Session:
@@ -215,20 +246,38 @@ class Session:
 
     def send(self, prompt: str, *, collect: Sequence[str] = ()) -> Result:
         """Send one message; the first turn carries the agent's instructions and skills."""
+        return self._send(prompt, collect=collect)[0]
+
+    def _send(self, prompt: str, *, collect: Sequence[str] = (),
+              samples: int = 1, in_process: bool = False) -> list[Result]:
         if not prompt.strip():
             raise ValueError("the prompt is empty")
+        if samples != 1 or in_process:
+            from ._openai import configuration
+
+            if (self.agent.harness != "openai-compatible" or self.turns
+                    or configuration(self.agent.model, self.agent.options)["tools"]):
+                raise ValueError("batch execution requires a fresh tool-free OpenAI-compatible session")
+            if in_process and (self.sandboxed or self.agent.options.get("bin")):
+                raise ValueError("in-process execution requires local mode without a custom interpreter")
         self.turns += 1
-        turn_dir = self.run_dir / f"turn-{self.turns}"
         text = self.harness.prompt(self.agent, prompt) if self.turns == 1 else prompt
-        write_text(turn_dir / "prompt.txt", text + "\n")
-        result = Result(
-            status="harness_error", answer="", dir=turn_dir, agent=self.agent.name,
-            harness=self.agent.harness, model=self.agent.model, turn=self.turns,
-            started_at=utc_now(),
-        )
+        results = []
+        started = utc_now()
+        for index in range(samples):
+            root = self.run_dir if samples == 1 else self.run_dir / f"sample-{index + 1}"
+            turn_dir = root / f"turn-{self.turns}"
+            write_text(turn_dir / "prompt.txt", text + "\n")
+            results.append(Result(
+                status="harness_error", answer="", dir=turn_dir, agent=self.agent.name,
+                harness=self.agent.harness, model=self.agent.model, turn=self.turns,
+                started_at=started,
+            ))
         clock = time.monotonic()
         done = Completed(125, "", "")
         phase = "setup"
+        failure: SandboxError | None = None
+        invocation: Invocation | None = None
         try:
             self._prepare()
             if ALL_ARTIFACTS in self.agent.artifacts:
@@ -246,46 +295,83 @@ class Session:
                 self._token_source = f".ghostlab-token-trace-{uuid.uuid4().hex}.json"
                 env[TOKEN_TRACE_ENV] = f"{self.box.workdir}/{self._token_source}"
             argv = invocation.argv if invocation.stdin else [*invocation.argv, text]
+            if samples > 1:
+                argv = [*argv, "--samples", str(samples)]
             phase = "exec"
-            done = self.box.run(argv, stdin=text if invocation.stdin else None, env=env,
-                                timeout=self.agent.timeout)
-            parsed = self.harness.parse(invocation, done.stdout, self.agent)
-            done.failure_kind = done.failure_kind or parsed.failure_kind
+            if in_process:
+                from ._openai import main
+
+                lines: list[str] = []
+
+                def emit(event: dict[str, Any]) -> None:
+                    lines.append(json.dumps(event, allow_nan=False) + "\n")
+
+                code = main(argv[2:], prompt=text, workdir=Path(self.box.workdir),
+                            env={**os.environ, **env}, emit=emit, timeout=self.agent.timeout)
+                done = Completed(code, "".join(lines), "")
+            else:
+                done = self.box.run(argv, stdin=text if invocation.stdin else None, env=env,
+                                    timeout=self.agent.timeout)
+        except SandboxError as exc:
+            failure = exc
+        except OSError as exc:
+            failure = SandboxError("sandbox_io_failed", str(exc))
+        source = self._token_source
+        for index, (result, output) in enumerate(zip(results, _sample_outputs(done, samples))):
+            if failure is not None:
+                self._sandbox_failure(result, failure, phase)
+                result.session_id = self.session_id
+            else:
+                assert invocation is not None
+                if self.agent.token_trace and samples > 1:
+                    from ._openai import sample_path
+
+                    self._token_source = str(sample_path(source, index, samples))
+                self._finish(result, output, invocation, collect, samples)
+            result.exit_code = output.exit_code
+            result.duration = round(time.monotonic() - clock, 2)
+            write_text(result.dir / "stdout.txt", output.stdout)
+            write_text(result.dir / "stderr.txt", output.stderr)
+            write_text(result.dir / "answer.md", result.answer + ("\n" if result.answer else ""))
+            write_json(result.dir / "result.json", result.to_dict())
+        return results
+
+    def _finish(self, result: Result, done: Completed, invocation: Invocation,
+                collect: Sequence[str], samples: int) -> None:
+        parsed = self.harness.parse(invocation, done.stdout, self.agent)
+        done.failure_kind = done.failure_kind or parsed.failure_kind
+        if samples == 1:
             self.session_id = self.session_id or parsed.session_id
-            result.status = _status(done, parsed.errors)
-            result.error = _error(result.status, done, parsed.errors)
-            if not result.ok:
-                result.failure_kind = done.failure_kind or result.status
-                result.failure_phase = phase
-                result.oom_killed, result.signal = done.oom_killed, done.signal
-                result.resource_error = done.resource_error
-            result.answer = parsed.message
-            result.tool_calls, result.builtin_calls = parsed.tool_calls, parsed.builtin_calls
-            phase = "fetch"
+            result.session_id = self.session_id
+        else:
+            result.session_id = parsed.session_id
+        result.status = _status(done, parsed.errors)
+        result.error = _error(result.status, done, parsed.errors)
+        if not result.ok:
+            result.failure_kind = done.failure_kind or result.status
+            result.failure_phase = "exec"
+            result.oom_killed, result.signal = done.oom_killed, done.signal
+            result.resource_error = done.resource_error
+        result.answer = parsed.message
+        result.reasoning_content = parsed.reasoning_content
+        result.tool_calls, result.builtin_calls = parsed.tool_calls, parsed.builtin_calls
+        try:
             for path in collect:
                 try:
-                    self.box.fetch(path, turn_dir / "files" / path)
+                    self.box.fetch(path, result.dir / "files" / path)
                     result.files.append(path)
                 except SandboxError as exc:
                     if exc.kind == PATH_MISSING:
                         result.error = (result.error + f"; could not collect {path}: {exc.detail}")[:500]
                     else:
-                        self._sandbox_failure(result, exc, phase)
-            self._extract(result, turn_dir / "artifacts")
+                        self._sandbox_failure(result, exc, "fetch")
+            self._extract(result, result.dir / "artifacts")
             self._validate_output(result)
             self._capture_token_trace(result)
         except SandboxError as exc:
-            self._sandbox_failure(result, exc, phase)
+            self._sandbox_failure(result, exc, "fetch")
         except OSError as exc:
-            self._sandbox_failure(result, SandboxError("sandbox_io_failed", str(exc)), phase)
-        result.session_id = self.session_id
-        result.exit_code = done.exit_code
-        result.duration = round(time.monotonic() - clock, 2)
-        write_text(turn_dir / "stdout.txt", done.stdout)
-        write_text(turn_dir / "stderr.txt", done.stderr)
-        write_text(turn_dir / "answer.md", result.answer + ("\n" if result.answer else ""))
-        write_json(turn_dir / "result.json", result.to_dict())
-        return result
+            self._sandbox_failure(result, SandboxError("sandbox_io_failed", str(exc)), "fetch")
 
     @staticmethod
     def _sandbox_failure(result: Result, exc: SandboxError, phase: str) -> None:
