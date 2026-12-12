@@ -138,6 +138,7 @@ class Agent:
     timeout: int = 900
     artifacts: tuple[str, ...] = ()  # paths to extract after each turn; () extracts nothing
     sandbox: Sandbox = field(default_factory=Sandbox)
+    web_search: bool | Mapping[str, str] | None = None
 
     def __post_init__(self) -> None:
         # Accept plain values from Python callers; config files go through from_dict.
@@ -161,6 +162,30 @@ class Agent:
             raise ConfigError("harness 'command' needs options.command (the argv to run)")
         if self.workspace is not None and not self.workspace.is_dir():
             raise ConfigError(f"workspace directory not found: {self.workspace}")
+        if self.web_search is not None:
+            if type(self.web_search) is not bool and not (
+                isinstance(self.web_search, Mapping)
+                and set(self.web_search) == {"mode"}
+                and self.web_search["mode"] in ("live", "cached")
+            ):
+                raise ConfigError("web_search must be true, false, or {mode: live|cached}")
+            if self.harness == "command":
+                raise ConfigError("web_search cannot control an arbitrary command harness")
+            if self.web_search_mode == "cached" and self.harness != "codex":
+                raise ConfigError("web_search mode 'cached' is only supported by codex")
+            if self.web_search_mode == "live" and self.harness == "copilot":
+                raise ConfigError(
+                    "copilot does not provide reliable headless web search; "
+                    "use claude, codex, or opencode, or omit web_search"
+                )
+
+    @property
+    def web_search_mode(self) -> str:
+        if self.web_search is None:
+            return ""
+        if isinstance(self.web_search, Mapping):
+            return self.web_search["mode"]
+        return "live" if self.web_search else "disabled"
 
     # -- construction ------------------------------------------------------ #
     @classmethod
@@ -226,6 +251,7 @@ class Agent:
             "timeout": self.timeout, "sandbox": self.sandbox.to_dict(),
             # Omitted when unset, so existing call caches keep their fingerprints.
             **({"artifacts": list(self.artifacts)} if self.artifacts else {}),
+            **({"web_search": self.web_search} if self.web_search is not None else {}),
         }
 
     # -- running ----------------------------------------------------------- #

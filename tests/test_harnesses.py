@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from ghostlab import Agent
+from ghostlab import Agent, ConfigError
 from ghostlab.harnesses import (
     GHOSTLAB_COPILOT_SESSION_PREFIX,
     HARNESSES,
@@ -126,3 +126,58 @@ def test_command_harness_prompt_modes() -> None:
     assert not build(by_arg).stdin
     with pytest.raises(ValueError, match="options.output"):
         build(by_arg.with_(options={"command": ["x"], "output": "xml"}))
+
+
+def test_web_search_maps_to_native_controls() -> None:
+    enabled = build(agent("claude", web_search=True, options={"allow_tools": ["Read"]})).argv
+    assert enabled[enabled.index("--allowedTools") + 1] == "mcp__tiny,mcp__hub,Read,WebSearch"
+    disabled = build(agent("claude", web_search=False)).argv
+    assert disabled[disabled.index("--disallowedTools") + 1] == "WebSearch,WebFetch"
+    for setting, mode in ((True, "live"), (False, "disabled"), ({"mode": "cached"}, "cached")):
+        assert f'web_search="{mode}"' in build(agent("codex", web_search=setting)).argv
+    assert not any("web_search=" in arg for arg in build(agent("codex")).argv)
+    copilot = build(agent("copilot", web_search=False)).argv
+    assert [copilot[i + 1] for i, arg in enumerate(copilot) if arg == "--excluded-tools"] == [
+        "web_search", "web_fetch",
+    ]
+
+
+def test_opencode_search_enables_headless_permission_and_egress() -> None:
+    configured = agent("opencode", model="anthropic/claude", web_search=True)
+    invocation = build(configured)
+    config = json.loads(invocation.env["OPENCODE_CONFIG_CONTENT"])
+    assert invocation.env["OPENCODE_ENABLE_EXA"] == "1"
+    assert config["permission"]["websearch"] == "allow"
+    assert config["tools"]["websearch"] is True
+    assert "mcp.exa.ai" in HARNESSES["opencode"].egress(configured)[0]
+    disabled = build(configured.with_(web_search=False))
+    config = json.loads(disabled.env["OPENCODE_CONFIG_CONTENT"])
+    assert disabled.env["OPENCODE_ENABLE_EXA"] == "0"
+    assert config["permission"]["websearch"] == "deny"
+    assert config["tools"]["websearch"] is False
+    assert config["permission"]["webfetch"] == "deny"
+
+
+@pytest.mark.parametrize("harness, options", [
+    ("claude", {"deny_tools": ["Web*"]}),
+    ("claude", {"extra_args": ["--tools", ""]}),
+    ("codex", {"extra_args": ["-c", 'web_search="disabled"']}),
+    ("opencode", {"config": {"permission": {"websearch": "deny"}}}),
+])
+def test_web_search_rejects_conflicting_native_options(harness, options) -> None:
+    with pytest.raises(ConfigError, match="conflicts"):
+        build(agent(harness, web_search=True, options=options))
+
+
+def test_failed_search_is_not_a_successful_turn() -> None:
+    configured = agent("claude", web_search=True)
+    events = [
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "search", "name": "WebSearch", "input": {"query": "x"}}]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "search", "is_error": True,
+             "content": "permission denied"}]}},
+        {"type": "result", "subtype": "success", "result": "I could not search."},
+    ]
+    parsed = HARNESSES["claude"].parse(build(configured), "\n".join(map(json.dumps, events)), configured)
+    assert parsed.errors == ["web_search failed: permission denied"]

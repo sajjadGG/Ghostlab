@@ -103,6 +103,26 @@ Codex reads `Bearer ${VAR}` and `${VAR}` headers from the environment itself,
 so those secrets never appear in its argv. OpenCode denies `bash`, `edit`, and
 `webfetch` unless `options.config.permission` allows them.
 
+### Web search
+
+Set `web_search: true`, `web_search: false`, or `web_search: {mode: cached}` on
+an agent. Omitting it preserves the harness's existing settings and defaults.
+
+| Harness | `true` / `{mode: live}` | `false` | Cached |
+| --- | --- | --- | --- |
+| Claude | pre-approves `WebSearch` | denies `WebSearch` and `WebFetch` | unsupported |
+| Codex | `web_search="live"` | `web_search="disabled"` | `web_search="cached"` |
+| Copilot | explicit configuration error (headless search is not reliably supported) | excludes and denies `web_search` and `web_fetch` | unsupported |
+| OpenCode | enables Exa search, allows `websearch`, and adds its endpoint to generated egress | disables `websearch`, `webfetch`, and `codesearch` | unsupported |
+| Command | explicit configuration error: Ghostlab cannot control an arbitrary program's search | same | unsupported |
+
+Unsupported modes and conflicting native search settings fail explicitly.
+Reported search-tool failures make the turn fail instead of silently returning
+a successful no-search answer. Existing `builtin_calls` contain search activity.
+These settings control native web tools, not networking through shell commands
+or user-supplied MCPs. For a strict offline experiment, also restrict those
+capabilities and the sandbox's network policy.
+
 Coding-agent sessions are tagged as synthetic: Codex gets
 `originator: ghostlab`, and Copilot session ids start with Ghostlab's reserved
 UUID prefix, so rollout collectors can exclude them.

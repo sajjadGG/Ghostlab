@@ -88,3 +88,27 @@ def test_python_construction_accepts_plain_values(tmp_path: Path) -> None:
     assert agent.sandbox == Sandbox(backend="local")
     assert agent.workspace == tmp_path.resolve()
     assert agent.mcps[0].name == "t"
+
+
+@pytest.mark.parametrize("setting, mode", [
+    (None, ""), (False, "disabled"), (True, "live"), ({"mode": "cached"}, "cached"),
+])
+def test_web_search_round_trips_without_changing_unset_configs(setting, mode) -> None:
+    agent = Agent(harness="codex", web_search=setting)
+    assert agent.web_search_mode == mode
+    assert Agent.from_dict(agent.to_dict()) == agent
+    assert ("web_search" in agent.to_dict()) == (setting is not None)
+
+
+@pytest.mark.parametrize("harness, setting, message", [
+    ("claude", "true", "web_search must"),
+    ("claude", 1, "web_search must"),
+    ("claude", {"mode": "offline"}, "web_search must"),
+    ("claude", {"mode": "live", "other": 1}, "web_search must"),
+    ("claude", {"mode": "cached"}, "only supported by codex"),
+    ("copilot", True, "headless web search"),
+    ("command", False, "arbitrary command"),
+])
+def test_invalid_or_unsupported_web_search_fails_clearly(harness, setting, message) -> None:
+    with pytest.raises(ConfigError, match=message):
+        Agent(harness=harness, web_search=setting, options={"command": ["echo"]})

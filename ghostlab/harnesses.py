@@ -17,6 +17,7 @@ import os
 import re
 import uuid
 from dataclasses import dataclass, field, replace
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
@@ -110,7 +111,13 @@ class Harness:
         return invocation
 
     def parse(self, invocation: Invocation, stdout: str, agent: "Agent") -> Parsed:
-        return PARSERS[invocation.parser](stdout, [m.name for m in agent.mcps])
+        parsed = PARSERS[invocation.parser](stdout, [m.name for m in agent.mcps])
+        if agent.web_search_mode in ("live", "cached"):
+            for call in parsed.builtin_calls:
+                if (call["tool"] in ("WebSearch", "web_search", "websearch")
+                        and call["status"] == "failed"):
+                    parsed.errors.append(f"web_search failed: {call.get('error')}")
+        return parsed
 
     def agent_files(self, agent: "Agent") -> list[Path]:
         """Host files the harness reads by path, so they must be in the sandbox."""
@@ -126,6 +133,17 @@ class Claude(Harness):
 
     def invocation(self, agent, *, workdir, inside, sandboxed):
         o = agent.options
+        mode = agent.web_search_mode
+        if mode:
+            from .agent import ConfigError
+
+            managed = {"--tools", "--allowedTools", "--allowed-tools",
+                       "--disallowedTools", "--disallowed-tools"}
+            if any(arg.split("=", 1)[0] in managed for arg in _strings(o.get("extra_args"))):
+                raise ConfigError("web_search conflicts with Claude tool flags in options.extra_args")
+            if mode == "live" and any(fnmatchcase("WebSearch", rule)
+                                      for rule in _strings(o.get("deny_tools"))):
+                raise ConfigError("web_search: true conflicts with options.deny_tools")
         argv = [self.bin(agent, sandboxed), "-p", "--output-format", "stream-json", "--verbose"]
         if agent.model:
             argv += ["--model", agent.model]
@@ -136,10 +154,15 @@ class Claude(Harness):
         # Headless Claude Code denies anything needing approval, so the agent's
         # own MCPs are pre-approved; built-ins follow allow_tools.
         allowed = [f"mcp__{m.name}" for m in agent.mcps] + _strings(o.get("allow_tools"))
+        denied = _strings(o.get("deny_tools"))
+        if mode == "live":
+            allowed.append("WebSearch")
+        elif mode == "disabled":
+            denied += ["WebSearch", "WebFetch"]
         if allowed:
             argv += ["--allowedTools", ",".join(dict.fromkeys(allowed))]
-        if o.get("deny_tools"):
-            argv += ["--disallowedTools", ",".join(_strings(o["deny_tools"]))]
+        if denied:
+            argv += ["--disallowedTools", ",".join(dict.fromkeys(denied))]
         if agent.mcps:
             config = mcp_servers(agent.mcps, inside, stdio_type="stdio")
             argv += ["--mcp-config", json.dumps(config, separators=(",", ":")), "--strict-mcp-config"]
@@ -197,6 +220,12 @@ class Codex(Harness):
 
     def invocation(self, agent, *, workdir, inside, sandboxed):
         o = agent.options
+        mode = agent.web_search_mode
+        if mode and any(arg == "--search" or re.search(r"\bweb_search\s*=", arg)
+                        for arg in _strings(o.get("extra_args"))):
+            from .agent import ConfigError
+
+            raise ConfigError("web_search conflicts with Codex search flags in options.extra_args")
         argv = [self.bin(agent, sandboxed),
                 "--sandbox", str(o.get("sandbox_mode") or "workspace-write"),
                 "-a", str(o.get("approval") or "never")]
@@ -204,6 +233,8 @@ class Codex(Harness):
             argv += ["-m", agent.model]
         if o.get("reasoning_effort"):
             argv += ["-c", f"model_reasoning_effort={json.dumps(str(o['reasoning_effort']))}"]
+        if mode:
+            argv += ["-c", f"web_search={json.dumps(mode)}"]
         overrides, env = codex_mcp_overrides(agent.mcps, inside)
         argv += [*overrides, "-C", workdir, *_strings(o.get("extra_args")),
                  "exec", "--json", "--skip-git-repo-check", "-"]
@@ -255,6 +286,9 @@ class Copilot(Harness):
         for key, flag in _COPILOT_REPEATED.items():
             for value in _strings(o.get(key)):
                 argv += [flag, value]
+        if agent.web_search_mode == "disabled":
+            argv += ["--excluded-tools", "web_search", "--excluded-tools", "web_fetch",
+                     "--deny-tool", "web_search", "--deny-tool", "web_fetch"]
         if agent.mcps:
             config = mcp_servers(agent.mcps, inside, stdio_type="local", extra={"tools": ["*"]})
             argv += ["--additional-mcp-config", json.dumps(config, separators=(",", ":"))]
@@ -312,6 +346,21 @@ class OpenCode(Harness):
             **extra,
             "permission": {**OPENCODE_DEFAULT_PERMISSION, **dict(extra.get("permission") or {})},
         }
+        mode = agent.web_search_mode
+        if mode:
+            from .agent import ConfigError
+
+            tools = dict(config.get("tools") or {})
+            permission = config["permission"]
+            if mode == "live":
+                if tools.get("websearch") is False or permission.get("websearch") == "deny":
+                    raise ConfigError("web_search: true conflicts with options.config websearch controls")
+                permission["websearch"] = "allow"
+                tools["websearch"] = True
+            else:
+                permission.update(websearch="deny", webfetch="deny", codesearch="deny")
+                tools.update(websearch=False, webfetch=False, codesearch=False)
+            config["tools"] = tools
         if agent.instruction_files:
             config["instructions"] = [inside(p) for p in agent.instruction_files]
         if agent.skills:
@@ -342,6 +391,8 @@ class OpenCode(Harness):
             argv += ["--agent", str(agent.options["default_agent"])]
         argv += ["--dir", workdir, *_strings(agent.options.get("extra_args"))]
         env = {"OPENCODE_CONFIG_CONTENT": json.dumps(self.project_config(agent, inside))}
+        if agent.web_search_mode:
+            env["OPENCODE_ENABLE_EXA"] = "1" if agent.web_search_mode == "live" else "0"
         if sandboxed:
             env.update(OPENCODE_SANDBOX_ENV)
         return Invocation(argv, env=env, parser="opencode")
@@ -363,7 +414,10 @@ class OpenCode(Harness):
                 "set sandbox.policy to an OpenShell policy file, or use a model from: "
                 + ", ".join(sorted(PROVIDER_ENDPOINTS)),
             )
-        return OPENCODE_CATALOG + PROVIDER_ENDPOINTS[provider], ["/usr/bin/node", "/usr/bin/opencode"]
+        hosts = OPENCODE_CATALOG + PROVIDER_ENDPOINTS[provider]
+        if agent.web_search_mode == "live":
+            hosts += ["mcp.exa.ai"]
+        return hosts, ["/usr/bin/node", "/usr/bin/opencode"]
 
 
 class Command(Harness):
