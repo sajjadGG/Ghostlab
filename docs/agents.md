@@ -6,7 +6,7 @@ Relative paths in a config file resolve against that file.
 
 ```yaml
 name: reviewer                       # default: the file name
-harness: claude                      # claude | codex | copilot | opencode | command
+harness: claude                      # claude | codex | copilot | opencode | command | openai-compatible
 model: sonnet                        # passed to the harness as-is
 instructions: Be concise.            # free text
 instruction_files: [AGENTS.md]       # files whose contents are instructions
@@ -41,8 +41,8 @@ tester = assistant.with_mcp("tiny", {"command": "node", "args": ["tiny-mcp.js"]}
 
 A session keeps one sandbox and one harness conversation alive. Later turns
 resume it with `--resume` (Claude Code), `exec resume` (Codex),
-`--session-id`/`--continue` (Copilot), or `--session` (OpenCode). Instructions
-and skills are sent on the first turn only.
+`--session-id`/`--continue` (Copilot), `--session` (OpenCode), or a saved message
+history (OpenAI-compatible). Instructions and skills are sent on the first turn only.
 
 `collect` copies workspace paths into the turn directory before the sandbox is
 torn down; they are listed in `result.files`.
@@ -91,6 +91,8 @@ A missing file, invalid JSON, or schema mismatch sets
 If the agent already failed, its original status is preserved and validation
 errors are attached. Without `output_schema`, missing artifacts still do not
 fail a turn. Required contract outputs cannot also be excluded.
+For cached pipelines, use a fresh run directory after changing schema files;
+the existing cache keys include their paths, not their contents.
 
 ### Result
 
@@ -141,6 +143,7 @@ is enabled. A missing trace is optional and omitted, not reused from an earlier
 turn. A malformed trace fails an otherwise successful turn with `harness_error`
 and `failure_kind: invalid_token_trace`; its raw file is retained for diagnosis.
 Harnesses without token data leave no trace field.
+Trace capture is independent of `artifact_excludes`.
 
 This shape matches Sama's `TokenTrace`. Its existing Ghostlab adapter can use
 `token_trace_artifact: "token-trace.json"` to consume the standard artifact;
@@ -171,7 +174,7 @@ failures (`sandbox_exec_failed`). If the entire sandbox disappears and counters
 cannot be read, the cause remains unknown rather than guessing OOM.
 
 Fetch/cleanup failures never overwrite an earlier agent failure: fetch details
-are appended to its error, and cleanup errors produce a warning. An OOM during
+are appended to its error, and cleanup exceptions produce a warning. An OOM during
 setup is still a setup failure, not evidence that the model exhausted resources.
 On POSIX hosts a turn timeout also terminates the invocation's process group,
 including child tool commands.
@@ -180,8 +183,9 @@ including child tool commands.
 
 Instruction files and skills are rendered into a preamble ahead of the task
 for every harness except OpenCode, which loads them natively. Every harness
-accepts `options.bin` (host binary) and `options.extra_args` (appended
-verbatim).
+accepts `options.bin` (host binary; Python interpreter for OpenAI-compatible).
+CLI harnesses also accept `options.extra_args` (appended verbatim); the native
+API runner uses the documented options instead.
 
 | Harness | Command | MCPs via | Options |
 | --- | --- | --- | --- |
@@ -190,10 +194,57 @@ verbatim).
 | `copilot` | `copilot --output-format json --prompt` | `--additional-mcp-config` | `agent`, `reasoning_effort`, `mode`, `allow_all`, `allow_all_tools`, `allow_tools`, `deny_tools`, `available_tools`, `excluded_tools`, `add_dirs`, `allow_urls`, `deny_urls`, `plugin_dirs`, ... |
 | `opencode` | `opencode run --format json` | its own config (`OPENCODE_CONFIG_CONTENT`) | `default_agent`, `config` (merged into `opencode.json`) |
 | `command` | `options.command` | — | `command` (argv), `prompt` (`stdin` or `arg`), `output` (`text`, or a harness name to parse its stream) |
+| `openai-compatible` | bundled Python HTTP/tool runner | not supported; fails explicitly if configured | `base_url`, `api_key_env`, `tools`, `max_turns`, `max_tokens`, `request_timeout`, `temperature` |
 
 Codex reads `Bearer ${VAR}` and `${VAR}` headers from the environment itself,
 so those secrets never appear in its argv. OpenCode denies `bash`, `edit`, and
 `webfetch` unless `options.config.permission` allows them.
+
+### Local models and OpenAI-compatible APIs
+
+No coding CLI or OpenAI SDK is required. Point the native harness at an
+OpenAI-compatible **Chat Completions** API, such as Ollama, LM Studio, llama.cpp,
+vLLM, or an API-key provider:
+
+```yaml
+harness: openai-compatible
+model: my-local-model
+options:
+  base_url: http://localhost:11434/v1
+  # api_key_env: OPENAI_API_KEY       # optional; omitted means no Authorization header
+  tools: [read_file, list_files, write_file, run_command]
+  max_turns: 16                     # maximum completion requests per agent turn
+  max_tokens: 4096                  # maximum generated tokens per request
+  request_timeout: 60               # seconds per HTTP request, bounded by agent.timeout
+sandbox: local                     # explicitly unsandboxed; use only with trusted models
+```
+
+`model` and `base_url` are required. `/chat/completions` is appended to the base
+URL. `api_key_env` names a host or agent environment variable, not an inline
+secret; it is forwarded into OpenShell when configured. Credentials in URLs
+are rejected, and HTTP redirects are not followed. `temperature` is omitted
+unless explicitly set.
+
+Only `read_file` and `list_files` are enabled by default. `tools: []` disables
+tools. `write_file` and `run_command` require explicit opt-in. File tools reject
+paths (including symlinks) escaping the private workspace. Shell commands
+have the authority of the execution backend: they are **not** confined by the
+file-tool path checks. Use OpenShell for untrusted models. Tool output is
+bounded and indicates truncation; failures remain visible in `builtin_calls`
+and in the next model request.
+
+Completed conversations resume across `session.send()` calls. Internal history
+is excluded from extracted artifacts. HTTP/provider outages are
+`model_unavailable`; malformed responses are `harness_error`; hitting the
+request or token budget is `agent_error`, not a successful truncated answer.
+The agent's overall timeout still bounds the entire tool loop.
+
+With `token_trace: true`, a backend may return a nonstandard `token_trace`
+object on its final response using the schema above. It must describe the
+**complete current turn**, including tool observations, with exact IDs and
+masks supplied by the backend. Ordinary Chat Completions `logprobs` do not
+include enough information to reconstruct that trace and are never converted
+into synthetic token IDs.
 
 ### Web search
 
@@ -207,6 +258,7 @@ an agent. Omitting it preserves the harness's existing settings and defaults.
 | Copilot | explicit configuration error (headless search is not reliably supported) | excludes and denies `web_search` and `web_fetch` | unsupported |
 | OpenCode | enables Exa search, allows `websearch`, and adds its endpoint to generated egress | disables `websearch`, `webfetch`, and `codesearch` | unsupported |
 | Command | explicit configuration error: Ghostlab cannot control an arbitrary program's search | same | unsupported |
+| OpenAI-compatible | explicit configuration error: no standard search API | no native search tools exposed | unsupported |
 
 Unsupported modes and conflicting native search settings fail explicitly.
 Reported search-tool failures make the turn fail instead of silently returning
@@ -232,6 +284,7 @@ sandbox:
   files: {/opt/agent/share/opencode/auth.json: ~/.local/share/opencode/auth.json}
   setup_commands: ["make build"]     # run once, before the first agent turn
   workspace_excludes: [.git, __pycache__, "*.pyc"]
+  # egress_endpoints: [http://host.docker.internal:11434]
   cpu: "2"
   memory: 4Gi
   keep: false                        # leave the sandbox running for debugging
@@ -263,6 +316,29 @@ when no `policy` is given, Ghostlab generates a least-privilege egress policy
 for the model's provider. The sandbox log is saved as `openshell.log`, and the
 sandbox is deleted unless `keep` is set. OpenShell failures are reported as
 `sandbox_error` and never fall back to local execution.
+
+Generated egress supports Google's `generativelanguage.googleapis.com` as well
+as the existing OpenCode providers. For a custom OpenCode provider, configure
+its `options.config.provider.<name>.options.baseURL` and explicitly allow the
+endpoint in `sandbox.egress_endpoints`. Endpoints are HTTP(S) URLs (or hostnames,
+defaulting to port 443); their actual ports are preserved, and only those
+host/port pairs are added.
+
+OpenAI-compatible runs generate egress for their configured API endpoint.
+Local/private IPs and local hostnames require `sandbox.egress_endpoints` or a
+custom `sandbox.policy`. For a host model server reachable at port 11434:
+
+```yaml
+options:
+  base_url: http://host.docker.internal:11434/v1
+sandbox:
+  backend: openshell
+  egress_endpoints: [http://host.docker.internal:11434]
+```
+
+The hostname must resolve and be reachable from the sandbox; Ghostlab does not
+expose host ports or rewrite `localhost` (which refers to the sandbox itself).
+A supplied policy always takes precedence over generated egress.
 
 **Local** runs the harness on the host, in a private copy of the workspace,
 with the full host environment. The copy sits in a neutral temporary directory

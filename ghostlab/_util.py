@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import urlsplit
 
 
 def utc_now() -> str:
@@ -47,8 +48,13 @@ def write_json(path: Path, data: Any) -> None:
     write_text(path, json.dumps(data, indent=2, ensure_ascii=False, default=str) + "\n")
 
 
-def read_json(path: Path) -> Any:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+def _invalid_json_number(value: str) -> None:
+    raise ValueError(f"non-standard JSON number: {value}")
+
+
+def read_json(path: Path, *, strict: bool = False) -> Any:
+    return json.loads(Path(path).read_text(encoding="utf-8"),
+                      parse_constant=_invalid_json_number if strict else None)
 
 
 def path_patterns(value: Any, name: str) -> tuple[str, ...]:
@@ -70,6 +76,17 @@ def is_excluded(path: str, patterns: Sequence[str]) -> bool:
         if any(fnmatchcase(candidate, variant) for candidate in candidates for variant in variants):
             return True
     return False
+
+
+def network_endpoint(value: str) -> tuple[str, int]:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("network endpoints must be non-empty strings")
+    parsed = urlsplit(value if "://" in value else f"https://{value}")
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("network endpoints need an HTTP(S) host without credentials")
+    if parsed.port == 0:
+        raise ValueError("network endpoint ports must be between 1 and 65535")
+    return parsed.hostname, parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
 
 
 def canonical(value: Any) -> str:

@@ -21,6 +21,7 @@ class Parsed:
     builtin_calls: list[dict[str, Any]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     session_id: str = ""
+    failure_kind: str = ""
 
 
 def classify_tool_failure(error: Any) -> str:
@@ -95,11 +96,13 @@ def parse_codex(stream: str, servers: Sequence[str] = ()) -> Parsed:
                     _fail(record, item.get("aggregated_output"))
             elif item.get("type") == "web_search":
                 action = item.get("action") if isinstance(item.get("action"), dict) else {}
-                _append(out.builtin_calls, {
+                record = _append(out.builtin_calls, {
                     "server": "builtin", "tool": "web_search", "status": "completed",
                     "arguments": {**action, "query": item.get("query") or action.get("query") or ""},
                     "result": item.get("results"), "error": None,
                 })
+                if item.get("status") == "failed" or item.get("error"):
+                    _fail(record, item.get("error") or "web search failed")
     out.message = "\n".join(messages).strip()
     return out
 
@@ -263,7 +266,33 @@ def parse_text(stream: str, servers: Sequence[str] = ()) -> Parsed:
     return Parsed(message=stream.strip())
 
 
+def parse_openai(stream: str, servers: Sequence[str] = ()) -> Parsed:
+    out = Parsed()
+    finished = False
+    for event in _events(stream):
+        kind = event.get("type")
+        if kind == "session":
+            out.session_id = str(event.get("session_id") or "")
+        elif kind == "result":
+            out.message = str(event.get("answer") or "")
+            finished = True
+        elif kind == "error":
+            out.errors.append(str(event.get("message") or "OpenAI-compatible runner failed"))
+            out.failure_kind = str(event.get("kind") or "harness_error")
+        elif kind == "tool":
+            record = _append(out.builtin_calls, {
+                "server": "builtin", "tool": event.get("name", "?"), "status": "completed",
+                "arguments": event.get("arguments"), "result": event.get("result"), "error": "",
+            })
+            if event.get("error"):
+                _fail(record, event["error"])
+    if not finished and not out.errors:
+        out.errors.append("OpenAI-compatible runner ended without a completion")
+        out.failure_kind = "harness_error"
+    return out
+
+
 PARSERS = {
     "codex": parse_codex, "claude": parse_claude, "copilot": parse_copilot,
-    "opencode": parse_opencode, "text": parse_text,
+    "opencode": parse_opencode, "text": parse_text, "openai-compatible": parse_openai,
 }

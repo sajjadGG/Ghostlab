@@ -35,7 +35,7 @@ from .sandbox import Sandbox
 if TYPE_CHECKING:
     from .session import Result, Session
 
-HARNESSES = ("claude", "codex", "copilot", "opencode", "command")
+HARNESSES = ("claude", "codex", "copilot", "opencode", "command", "openai-compatible")
 
 
 class ConfigError(ValueError):
@@ -164,6 +164,15 @@ class Agent:
             )
         if self.harness == "command" and not self.options.get("command"):
             raise ConfigError("harness 'command' needs options.command (the argv to run)")
+        if self.harness == "openai-compatible":
+            from ._openai import configuration
+
+            if self.mcps:
+                raise ConfigError("openai-compatible supports workspace tools, not MCP servers")
+            try:
+                configuration(self.model, self.options)
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
         if self.workspace is not None and not self.workspace.is_dir():
             raise ConfigError(f"workspace directory not found: {self.workspace}")
         if not isinstance(self.output_schema, Mapping):
@@ -191,7 +200,8 @@ class Agent:
         if self.token_trace:
             from .traces import TOKEN_TRACE_ARTIFACT
 
-            if TOKEN_TRACE_ARTIFACT in (*self.artifacts, *self.output_schema):
+            if any(Path(path.strip("/")).as_posix() == TOKEN_TRACE_ARTIFACT
+                   for path in (*self.artifacts, *self.output_schema)):
                 raise ConfigError(f"{TOKEN_TRACE_ARTIFACT} is reserved when token_trace is enabled")
         if self.web_search is not None:
             if type(self.web_search) is not bool and not (
@@ -209,6 +219,8 @@ class Agent:
                     "copilot does not provide reliable headless web search; "
                     "use claude, codex, or opencode, or omit web_search"
                 )
+            if self.web_search_mode == "live" and self.harness == "openai-compatible":
+                raise ConfigError("openai-compatible has no portable native web-search API; use another harness")
 
     @property
     def web_search_mode(self) -> str:

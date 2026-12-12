@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ghostlab"
 dynamic = ["version"]
-description = "A headless runner for coding agents (Claude Code, Codex, Copilot, OpenCode), sandboxed in NVIDIA OpenShell, with a Python SDK for checkpointed, resumable agent pipelines: evals, labeling, and batch jobs."
+description = "A headless runner for coding agents and OpenAI-compatible models, sandboxed in NVIDIA OpenShell, with a Python SDK for checkpointed, resumable agent pipelines: evals, labeling, and batch jobs."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

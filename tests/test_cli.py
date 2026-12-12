@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from conftest import FAKE_AGENT
+from ghostlab import TokenTrace
 from ghostlab.cli import main
 
 
@@ -64,3 +65,39 @@ def test_exec_extracts_artifacts_and_reports_missing(tmp_path: Path, capsys) -> 
     err = capsys.readouterr().err
     assert code == 0 and "missing artifacts: missing.txt" in err
     assert (tmp_path / "run/turn-1/artifacts/out.txt").read_text() == "written\n"
+
+
+def test_exec_json_exposes_the_standard_token_trace(tmp_path: Path, capsys) -> None:
+    trace = {"token_ids": [1, 2], "logprobs": [0.0, -0.5], "assistant_mask": [False, True]}
+    program = ("import os,json\nfrom pathlib import Path\n"
+               f"Path(os.environ['GHOSTLAB_TOKEN_TRACE_PATH']).write_text(json.dumps({trace!r}))\n"
+               "print('answer')\n")
+    config = agent_file(tmp_path)
+    config.write_text(json.dumps({
+        "harness": "command", "sandbox": "local", "token_trace": True,
+        "options": {"command": [sys.executable, "-c", program]},
+    }))
+    assert main(["exec", "--agent", str(config), "go", "--json",
+                 "--run-dir", str(tmp_path / "run")]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["status"] == "completed" and result["artifacts"] == ["token-trace.json"]
+    assert TokenTrace.load(Path(result["dir"]) / result["token_trace"]).to_dict() == trace
+
+
+def test_exec_json_classifies_contract_failures(tmp_path: Path, capsys) -> None:
+    config = agent_file(tmp_path)
+    data = json.loads(config.read_text())
+    (tmp_path / "schema.json").write_text('{"type":"object"}')
+    config.write_text(json.dumps({**data, "output_schema": {"required.json": "schema.json"}}))
+    assert main(["exec", "--agent", str(config), "go", "--json",
+                 "--run-dir", str(tmp_path / "run")]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert (result["status"], result["failure_phase"]) == ("output_contract_failed", "fetch")
+    assert "required.json" in result["output_errors"]
+
+
+def test_exec_rejects_unsupported_search_before_starting(tmp_path: Path, capsys) -> None:
+    config = agent_file(tmp_path)
+    config.write_text(json.dumps({"harness": "copilot", "web_search": True}))
+    assert main(["exec", "--agent", str(config), "go"]) == 2
+    assert "headless web search" in capsys.readouterr().err

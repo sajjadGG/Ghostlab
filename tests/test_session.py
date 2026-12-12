@@ -274,6 +274,19 @@ def test_artifact_contracts_validate_required_outputs(
         assert result.missing_artifacts == ["report.json"]
 
 
+def test_artifact_contracts_reject_nonstandard_json_numbers(local_agent, tmp_path):
+    schema = tmp_path / "schema.json"
+    schema.write_text('{"type":"number"}')
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "number.json").write_text("NaN")
+    result = local_agent.with_(workspace=repo, output_schema={"number.json": schema}).run(
+        "go", tmp_path / "run"
+    )
+    assert result.status == "output_contract_failed"
+    assert "non-standard JSON number" in result.output_errors["number.json"]
+
+
 def test_contracts_preserve_agent_failure_and_never_fetch_remote_refs(
     local_agent: Agent, tmp_path: Path,
 ) -> None:

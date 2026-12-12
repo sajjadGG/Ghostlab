@@ -1,6 +1,6 @@
 ---
 name: ghostlab
-description: Run a configured coding agent (Claude Code, Codex, Copilot CLI, OpenCode) headlessly on a task — locally or sandboxed in NVIDIA OpenShell — or write a Ghostlab pipeline that chains agent calls into a checkpointed, resumable job (evaluations such as MCP or skill evals, dataset labeling, test generation, any batch agent work). Use when asked to run an agent on a task in a sandbox, to run many agent tasks over a dataset, to build an agentic eval, or to resume or inspect a Ghostlab run.
+description: Run a configured coding agent (Claude Code, Codex, Copilot CLI, OpenCode, or an OpenAI-compatible API) headlessly on a task — locally or sandboxed in NVIDIA OpenShell — or write a Ghostlab pipeline that chains agent calls into a checkpointed, resumable job (evaluations such as MCP or skill evals, dataset labeling, test generation, any batch agent work). Use when asked to run an agent on a task in a sandbox, to run many agent tasks over a dataset, to build an agentic eval, or to resume or inspect a Ghostlab run.
 ---
 
 # Ghostlab
@@ -22,7 +22,7 @@ ghostlab exec --agent agent.yaml "task" [--sandbox local] [--collect OUT.md] [--
 A minimal agent:
 
 ```yaml
-harness: claude        # claude | codex | copilot | opencode | command
+harness: claude        # claude | codex | copilot | opencode | command | openai-compatible
 model: sonnet
 instructions: Be concise.
 skills: [skills/x]
@@ -33,6 +33,18 @@ sandbox: {backend: openshell, providers: [anthropic]}   # or: sandbox: local
 
 The answer goes to stdout. The trace is in `runs/<stamp>-<name>/turn-1/`
 (`prompt.txt`, `stdout.txt`, `stderr.txt`, `answer.md`, `result.json`).
+
+For local/hosted Chat Completions APIs, select `harness: openai-compatible`,
+set `model` and `options.base_url`, and optionally name `options.api_key_env`.
+Its default tools are read-only; opt into `write_file` and `run_command`
+explicitly. Use `sandbox.egress_endpoints` to allow local model endpoints
+inside OpenShell; `localhost` there is the sandbox, not the host.
+
+Optional controls include `web_search`, `sandbox.setup_commands`,
+`sandbox.workspace_excludes`, `artifact_excludes`, and `output_schema`
+(artifact paths mapped to JSON Schema files). See the
+[agent reference](https://sajjadgg.github.io/Ghostlab/agents/) for supported
+search modes, schema validation, and exact token-trace capture.
 
 ## Many tasks: write a pipeline
 
@@ -80,7 +92,14 @@ report.
 | `model_unavailable` | quota, auth, or an unsupported model; change the model or the credentials |
 | `timed_out` | raise the agent's `timeout` |
 | `sandbox_error` | OpenShell failed (gateway, image, policy); check `openshell status` and `openshell.log` |
-| `harness_error` | the CLI binary was not found |
+| `harness_error` | the CLI binary, provider response, or emitted token trace was invalid |
+| `output_contract_failed` | a required JSON artifact was missing, invalid JSON, or failed its schema |
+
+Use `failure_kind` and `failure_phase` to distinguish setup, execution, and
+fetch failures before choosing a retry or reward policy. SIGKILL alone is not
+OOM evidence; consult `oom_killed` and `resource_error`. With
+`token_trace: true`, `result.token_trace` references a validated
+`artifacts/token-trace.json` when the producer can supply exact token data.
 
 A failed pipeline item keeps its traceback in `<NN-stage>/<key>/item.json` and
 the traces of failed attempts under `attempts/N/`.

@@ -116,6 +116,8 @@ def _status(done: Completed, errors: Sequence[str]) -> str:
         return "sandbox_error"
     if done.failure_kind in ("oom_killed", "cpu_limit", "signal"):
         return "agent_error"
+    if done.failure_kind in ("model_unavailable", "harness_error", "agent_error"):
+        return done.failure_kind
     if done.exit_code == 127 and "not found" in done.stderr:
         return "harness_error"
     if done.exit_code == 0 and not errors:
@@ -248,6 +250,7 @@ class Session:
             done = self.box.run(argv, stdin=text if invocation.stdin else None, env=env,
                                 timeout=self.agent.timeout)
             parsed = self.harness.parse(invocation, done.stdout, self.agent)
+            done.failure_kind = done.failure_kind or parsed.failure_kind
             self.session_id = self.session_id or parsed.session_id
             result.status = _status(done, parsed.errors)
             result.error = _error(result.status, done, parsed.errors)
@@ -301,6 +304,9 @@ class Session:
         is listed in ``result.missing_artifacts`` rather than failing the turn.
         """
         wanted: list[str] = []
+        excludes = (*self.agent.artifact_excludes, *(self._base.private_paths if self._base else ()))
+        if self.agent.token_trace:
+            excludes += (".ghostlab-token-trace-*.json", TOKEN_TRACE_ARTIFACT)
         for path in (*self.agent.artifacts, *self.agent.output_schema):
             if path != ALL_ARTIFACTS:
                 wanted.append(path)
@@ -310,13 +316,11 @@ class Session:
             except SandboxError as exc:
                 self._sandbox_failure(result, exc, "fetch")
         for path in dict.fromkeys(wanted):
-            if self.agent.token_trace and path in (self._token_source, TOKEN_TRACE_ARTIFACT):
-                continue
-            if is_excluded(path, self.agent.artifact_excludes):
+            if is_excluded(path, excludes):
                 continue
             name = path.strip("/") or "root"
             try:
-                self.box.fetch(path, dest / name, excludes=self.agent.artifact_excludes)
+                self.box.fetch(path, dest / name, excludes=excludes)
                 result.artifacts.append(name)
             except SandboxError as exc:
                 if exc.kind != PATH_MISSING:
@@ -334,7 +338,7 @@ class Session:
         for name, schema in self.agent.output_schema.items():
             path = result.dir / "artifacts" / name.strip("/")
             try:
-                value = read_json(path)
+                value = read_json(path, strict=True)
                 load_schema(schema).validate(value)
             except (OSError, ValueError, ValidationError, Unresolvable) as exc:
                 result.output_errors[name] = str(exc)[:1000]

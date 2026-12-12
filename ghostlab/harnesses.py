@@ -12,15 +12,18 @@ harness accepts ``bin`` (host binary) and ``extra_args`` (appended verbatim).
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
+import sys
 import uuid
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
+from ._util import network_endpoint
 from .parsers import PARSERS, Parsed
 
 if TYPE_CHECKING:
@@ -47,6 +50,7 @@ class Invocation:
     stdin: bool = True  # False: the prompt is appended as the last argument
     env: dict[str, str] = field(default_factory=dict)
     parser: str = "text"
+    private_paths: tuple[str, ...] = ()
 
 
 def _strings(value: Any) -> list[str]:
@@ -317,6 +321,7 @@ PROVIDER_ENDPOINTS = {
     "anthropic": ["api.anthropic.com"],
     "openai": ["api.openai.com"],
     "azure": ["management.azure.com"],
+    "google": ["generativelanguage.googleapis.com"],
 }
 # Matches docker/agent-sandbox.Dockerfile: OpenCode state lives outside the
 # workspace, so an `edit`-permitted agent cannot read or rewrite its own auth.
@@ -353,12 +358,15 @@ class OpenCode(Harness):
             tools = dict(config.get("tools") or {})
             permission = config["permission"]
             if mode == "live":
-                if tools.get("websearch") is False or permission.get("websearch") == "deny":
+                if tools.get("websearch") is False or permission.get("websearch") not in (None, "allow"):
                     raise ConfigError("web_search: true conflicts with options.config websearch controls")
+                permission.pop("websearch", None)
                 permission["websearch"] = "allow"
                 tools["websearch"] = True
             else:
-                permission.update(websearch="deny", webfetch="deny", codesearch="deny")
+                for name in ("websearch", "webfetch", "codesearch"):
+                    permission.pop(name, None)
+                    permission[name] = "deny"
                 tools.update(websearch=False, webfetch=False, codesearch=False)
             config["tools"] = tools
         if agent.instruction_files:
@@ -405,7 +413,8 @@ class OpenCode(Harness):
 
     def egress(self, agent):
         provider = agent.model.split("/", 1)[0]
-        if provider not in PROVIDER_ENDPOINTS:
+        explicit = list(agent.sandbox.egress_endpoints)
+        if provider not in PROVIDER_ENDPOINTS and not explicit:
             from .sandbox import SandboxError
 
             raise SandboxError(
@@ -414,10 +423,64 @@ class OpenCode(Harness):
                 "set sandbox.policy to an OpenShell policy file, or use a model from: "
                 + ", ".join(sorted(PROVIDER_ENDPOINTS)),
             )
-        hosts = OPENCODE_CATALOG + PROVIDER_ENDPOINTS[provider]
+        hosts = OPENCODE_CATALOG + PROVIDER_ENDPOINTS.get(provider, []) + explicit
+        config = agent.options.get("config") or {}
+        provider_config = (config.get("provider") or {}).get(provider) or {}
+        base_url = (provider_config.get("options") or {}).get("baseURL")
+        if base_url and network_endpoint(base_url) not in {network_endpoint(host) for host in hosts}:
+            from .sandbox import SandboxError
+
+            raise SandboxError("sandbox_policy_missing",
+                               "the custom provider baseURL needs sandbox.egress_endpoints or sandbox.policy")
         if agent.web_search_mode == "live":
             hosts += ["mcp.exa.ai"]
         return hosts, ["/usr/bin/node", "/usr/bin/opencode"]
+
+
+class OpenAICompatible(Harness):
+    name = "openai-compatible"
+    binary = "python3"
+
+    def invocation(self, agent, *, workdir, inside, sandboxed):
+        from ._openai import configuration
+        from .agent import ConfigError
+
+        config = configuration(agent.model, agent.options)
+        config["request_timeout"] = min(config["request_timeout"], agent.timeout)
+        env = {}
+        key = config["api_key_env"]
+        if key:
+            if key in os.environ:
+                env[key] = os.environ[key]
+            elif key not in agent.env:
+                raise ConfigError(f"missing API key environment variable: {key}")
+        state = f".ghostlab/openai-{uuid.uuid4().hex}.json"
+        binary = self.bin(agent, sandboxed) if sandboxed else str(agent.options.get("bin") or sys.executable)
+        argv = [binary, inside(Path(__file__).with_name("_openai.py")),
+                "--config", json.dumps(config), "--state", f"{workdir}/{state}"]
+        return Invocation(argv, env=env, parser=self.name, private_paths=(state,))
+
+    def agent_files(self, agent):
+        return [Path(__file__).with_name("_openai.py")]
+
+    def egress(self, agent):
+        from .sandbox import SandboxError
+
+        url = agent.options["base_url"]
+        host, port = network_endpoint(url)
+        try:
+            local = not ipaddress.ip_address(host).is_global
+        except ValueError:
+            local = "." not in host or host.endswith((".localhost", ".local", ".internal"))
+        if local and (host, port) not in {
+            network_endpoint(endpoint) for endpoint in agent.sandbox.egress_endpoints
+        }:
+            raise SandboxError(
+                "sandbox_policy_missing",
+                "local/private model endpoints require sandbox.egress_endpoints or sandbox.policy; "
+                "localhost inside OpenShell refers to the sandbox, not the host",
+            )
+        return [url, *agent.sandbox.egress_endpoints], ["/usr/bin/python3", "/usr/local/bin/python3"]
 
 
 class Command(Harness):
@@ -445,5 +508,5 @@ class Command(Harness):
 
 
 HARNESSES: dict[str, Harness] = {
-    h.name: h for h in (Claude(), Codex(), Copilot(), OpenCode(), Command())
+    h.name: h for h in (Claude(), Codex(), Copilot(), OpenCode(), Command(), OpenAICompatible())
 }
