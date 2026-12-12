@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import pytest
 
-from ghostlab import Agent
+from ghostlab import Agent, ConfigError
 from ghostlab.harnesses import (
     GHOSTLAB_COPILOT_SESSION_PREFIX,
     HARNESSES,
@@ -126,3 +127,129 @@ def test_command_harness_prompt_modes() -> None:
     assert not build(by_arg).stdin
     with pytest.raises(ValueError, match="options.output"):
         build(by_arg.with_(options={"command": ["x"], "output": "xml"}))
+
+
+def test_web_search_maps_to_native_controls() -> None:
+    enabled = build(agent("claude", web_search=True, options={"allow_tools": ["Read"]})).argv
+    assert enabled[enabled.index("--allowedTools") + 1] == "mcp__tiny,mcp__hub,Read,WebSearch"
+    disabled = build(agent("claude", web_search=False)).argv
+    assert disabled[disabled.index("--disallowedTools") + 1] == "WebSearch,WebFetch"
+    for setting, mode in ((True, "live"), (False, "disabled"), ({"mode": "cached"}, "cached")):
+        assert f'web_search="{mode}"' in build(agent("codex", web_search=setting)).argv
+    assert not any("web_search=" in arg for arg in build(agent("codex")).argv)
+    copilot = build(agent("copilot", web_search=False)).argv
+    assert [copilot[i + 1] for i, arg in enumerate(copilot) if arg == "--excluded-tools"] == [
+        "web_search", "web_fetch",
+    ]
+
+
+def test_opencode_search_enables_headless_permission_and_egress() -> None:
+    configured = agent("opencode", model="anthropic/claude", web_search=True)
+    invocation = build(configured)
+    config = json.loads(invocation.env["OPENCODE_CONFIG_CONTENT"])
+    assert invocation.env["OPENCODE_ENABLE_EXA"] == "1"
+    assert config["permission"]["websearch"] == "allow"
+    assert config["tools"]["websearch"] is True
+    assert "mcp.exa.ai" in HARNESSES["opencode"].egress(configured)[0]
+    disabled = build(configured.with_(web_search=False))
+    config = json.loads(disabled.env["OPENCODE_CONFIG_CONTENT"])
+    assert disabled.env["OPENCODE_ENABLE_EXA"] == "0"
+    assert config["permission"]["websearch"] == "deny"
+    assert config["tools"]["websearch"] is False
+    assert config["permission"]["webfetch"] == "deny"
+
+
+@pytest.mark.parametrize("harness, options", [
+    ("claude", {"deny_tools": ["Web*"]}),
+    ("claude", {"extra_args": ["--tools", ""]}),
+    ("codex", {"extra_args": ["-c", 'web_search="disabled"']}),
+    ("opencode", {"config": {"permission": {"websearch": "deny"}}}),
+])
+def test_web_search_rejects_conflicting_native_options(harness, options) -> None:
+    with pytest.raises(ConfigError, match="conflicts"):
+        build(agent(harness, web_search=True, options=options))
+
+
+def test_failed_search_is_not_a_successful_turn() -> None:
+    configured = agent("claude", web_search=True)
+    events = [
+        {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "search", "name": "WebSearch", "input": {"query": "x"}}]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "search", "is_error": True,
+             "content": "permission denied"}]}},
+        {"type": "result", "subtype": "success", "result": "I could not search."},
+    ]
+    parsed = HARNESSES["claude"].parse(build(configured), "\n".join(map(json.dumps, events)), configured)
+    assert parsed.errors == ["web_search failed: permission denied"]
+
+
+def test_google_and_explicit_local_provider_egress() -> None:
+    from ghostlab import Sandbox, SandboxError
+    from ghostlab.sandbox import render_egress_policy
+    import yaml
+
+    google = Agent(harness="opencode", model="google/gemini")
+    assert "generativelanguage.googleapis.com" in HARNESSES["opencode"].egress(google)[0]
+    local = Agent(harness="opencode", model="local/model", options={"config": {
+        "provider": {"local": {"options": {"baseURL": "http://host.docker.internal:11434/v1"}}},
+    }})
+    with pytest.raises(SandboxError, match="sandbox_policy_missing"):
+        HARNESSES["opencode"].egress(local)
+    local = local.with_(sandbox=Sandbox(egress_endpoints=["http://host.docker.internal:11434"]))
+    hosts, binaries = HARNESSES["opencode"].egress(local)
+    policy = yaml.safe_load(render_egress_policy(hosts, binaries))
+    assert {"host": "host.docker.internal", "port": 11434} in policy["network_policies"]["agent_provider"]["endpoints"]
+
+
+def test_native_harness_requires_opt_in_for_local_sandbox_endpoints(monkeypatch) -> None:
+    from ghostlab import Sandbox, SandboxError
+
+    native = Agent(harness="openai-compatible", model="local",
+                   options={"base_url": "http://127.0.0.1:8000/v1", "api_key_env": "MODEL_KEY"})
+    with pytest.raises(SandboxError, match="local/private"):
+        HARNESSES["openai-compatible"].egress(native)
+    native = native.with_(sandbox=Sandbox(egress_endpoints=["http://127.0.0.1:8000"]))
+    endpoints, binaries = HARNESSES["openai-compatible"].egress(native)
+    assert endpoints[0] == "http://127.0.0.1:8000/v1"
+    for executable in ("/usr/bin/python3.12", "/usr/local/bin/python3.13"):
+        assert any(fnmatchcase(executable, pattern) for pattern in binaries)
+    monkeypatch.setenv("MODEL_KEY", "test-only-secret")
+    invocation = build(native)
+    assert invocation.env["MODEL_KEY"] == "test-only-secret"
+    assert not any("test-only-secret" in value for value in invocation.argv)
+
+
+@pytest.mark.parametrize("options, match", [
+    ({"base_url": "file:///tmp/model"}, "HTTP"),
+    ({"base_url": "https://user:secret@example.com/v1"}, "credentials"),
+    ({"base_url": "http://localhost:0/v1"}, "ports"),
+    ({"base_url": "http://localhost/v1", "max_turns": 0}, "max_turns"),
+    ({"base_url": "http://localhost/v1", "tools": ["unknown"]}, "tools"),
+    ({"base_url": "http://localhost/v1", "api_key": "inline-key"}, "unknown"),
+])
+def test_native_config_rejects_invalid_or_ignored_options(options, match) -> None:
+    with pytest.raises(ConfigError, match=match):
+        Agent(harness="openai-compatible", model="local", options=options)
+
+
+def test_codex_search_failures_do_not_silently_succeed() -> None:
+    configured = agent("codex", web_search=True)
+    event = {"type": "item.completed", "item": {"type": "web_search", "status": "failed",
+                                               "error": "permission denied"}}
+    parsed = HARNESSES["codex"].parse(build(configured), json.dumps(event), configured)
+    assert parsed.errors == ["web_search failed: permission denied"]
+
+
+def test_opencode_search_permissions_take_precedence_over_wildcards() -> None:
+    configured = agent("opencode", web_search=True, options={
+        "config": {"permission": {"websearch": "allow", "*": "deny"}},
+    })
+    permissions = json.loads(build(configured).env["OPENCODE_CONFIG_CONTENT"])["permission"]
+    assert list(permissions)[-1] == "websearch" and permissions["websearch"] == "allow"
+    disabled = configured.with_(web_search=False, options={
+        "config": {"permission": {"websearch": "allow", "*": "allow"}},
+    })
+    permissions = json.loads(build(disabled).env["OPENCODE_CONFIG_CONTENT"])["permission"]
+    assert list(permissions)[-3:] == ["websearch", "webfetch", "codesearch"]
+    assert permissions["websearch"] == "deny"

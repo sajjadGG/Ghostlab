@@ -6,8 +6,8 @@
 into checkpointed, resumable jobs.**
 
 Define an agent once — harness, model, instructions, skills, MCP servers,
-workspace — and run it in **Claude Code, Codex, GitHub Copilot CLI, or
-OpenCode**, on your machine or inside an **NVIDIA OpenShell** sandbox. Then
+workspace — and run it in **Claude Code, Codex, GitHub Copilot CLI,
+OpenCode, or an OpenAI-compatible model API**, on your machine or inside an **NVIDIA OpenShell** sandbox. Then
 chain agent calls into pipelines for evaluations, labeling, testing, or any
 batch job: every item and every agent call is checkpointed, so an interrupted
 run picks up where it stopped.
@@ -24,7 +24,7 @@ pip install ghostlab
 ```yaml
 # agent.yaml
 name: reviewer
-harness: claude            # claude | codex | copilot | opencode | command
+harness: claude            # claude | codex | copilot | opencode | command | openai-compatible
 model: sonnet
 instructions: Be concise.
 skills: [skills/review]
@@ -32,6 +32,7 @@ mcps:
   docs: {command: node, args: [docs-mcp.js]}
 workspace: repo            # the agent works on a private copy
 artifacts: [REVIEW.md]     # extracted after the run (default: none); `all` = every file it wrote
+web_search: false         # optional portable control; omit to keep harness defaults
 sandbox: {backend: openshell, providers: [anthropic]}
 ```
 
@@ -50,6 +51,18 @@ with agent.session() as chat:          # multi-turn: the harness session resumes
     chat.send("Find the bug")
     chat.send("Now fix it")
 ```
+
+For prepared workspaces and validated outputs, add optional
+`sandbox.setup_commands`, `sandbox.workspace_excludes`, `artifact_excludes`,
+and `output_schema` (artifact path to JSON Schema file). See the
+[agent reference](docs/agents.md) for configuration and failure semantics.
+
+Local Ollama, LM Studio, llama.cpp, and vLLM servers work through
+`harness: openai-compatible` with `options.base_url` and a model name; no coding
+CLI is needed. Start from [the native API example](examples/agents/openai-compatible.yaml).
+For training consumers, `token_trace: true` captures producer-supplied exact
+token traces, while structured failure fields distinguish setup errors from
+execution/resource failures without guessing that every SIGKILL was OOM.
 
 ## Compose a pipeline
 

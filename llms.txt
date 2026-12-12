@@ -1,8 +1,8 @@
 # Ghostlab
 
-> A headless runner for coding agents (Claude Code, Codex, GitHub Copilot CLI, OpenCode, or any CLI), sandboxed in NVIDIA OpenShell, plus a Python SDK for composing agent calls into checkpointed, resumable pipelines — evaluations, labeling, testing, and other batch jobs.
+> A headless runner for coding agents (Claude Code, Codex, GitHub Copilot CLI, OpenCode, any CLI, or an OpenAI-compatible API), sandboxed in NVIDIA OpenShell, plus a Python SDK for composing agent calls into checkpointed, resumable pipelines — evaluations, labeling, testing, and other batch jobs.
 
-The package and CLI are both `ghostlab`. Its only dependency is PyYAML. Ghostlab is infrastructure: job-specific logic (such as an MCP evaluation) lives in user pipelines, like the ones in `examples/`.
+The package and CLI are both `ghostlab`. Runtime dependencies are PyYAML and jsonschema. Ghostlab is infrastructure: job-specific logic (such as an MCP evaluation) lives in user pipelines, like the ones in `examples/`.
 
 ## Architecture (modules under `ghostlab/`)
 
@@ -11,6 +11,9 @@ The package and CLI are both `ghostlab`. Its only dependency is PyYAML. Ghostlab
 - [parsers.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/parsers.py): each harness's JSONL stream → message, MCP/built-in tool calls, errors, session id.
 - [sandbox.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/sandbox.py): `Sandbox` config and the two boxes — `LocalBox` and `OpenShellBox` (create, upload, exec, fetch, delete).
 - [session.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/session.py): `Session` (multi-turn, resumes the harness session) and `Result` with classified statuses.
+- [_openai.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/_openai.py): stdlib-only Chat Completions tool loop for local and hosted models; explicit workspace-tool permissions.
+- [traces.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/traces.py): validated optional `TokenTrace` (`token_ids`, `logprobs`, `assistant_mask`); no retokenized or fabricated rollout data.
+- [contracts.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/contracts.py): optional artifact JSON Schema validation without network reference retrieval.
 - [pipeline.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/pipeline.py): `stage`, `Pipeline`, `Context` — map / fan-out / gather stages, item checkpoints, per-call caching, resume.
 - [cli.py](https://github.com/sajjadGG/Ghostlab/blob/main/ghostlab/cli.py): `ghostlab exec`, `run`, `status`.
 

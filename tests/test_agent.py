@@ -88,3 +88,59 @@ def test_python_construction_accepts_plain_values(tmp_path: Path) -> None:
     assert agent.sandbox == Sandbox(backend="local")
     assert agent.workspace == tmp_path.resolve()
     assert agent.mcps[0].name == "t"
+
+
+@pytest.mark.parametrize("setting, mode", [
+    (None, ""), (False, "disabled"), (True, "live"), ({"mode": "cached"}, "cached"),
+])
+def test_web_search_round_trips_without_changing_unset_configs(setting, mode) -> None:
+    agent = Agent(harness="codex", web_search=setting)
+    assert agent.web_search_mode == mode
+    assert Agent.from_dict(agent.to_dict()) == agent
+    assert ("web_search" in agent.to_dict()) == (setting is not None)
+
+
+@pytest.mark.parametrize("harness, setting, message", [
+    ("claude", "true", "web_search must"),
+    ("claude", 1, "web_search must"),
+    ("claude", {"mode": "offline"}, "web_search must"),
+    ("claude", {"mode": "live", "other": 1}, "web_search must"),
+    ("claude", {"mode": "cached"}, "only supported by codex"),
+    ("copilot", True, "headless web search"),
+    ("command", False, "arbitrary command"),
+])
+def test_invalid_or_unsupported_web_search_fails_clearly(harness, setting, message) -> None:
+    with pytest.raises(ConfigError, match=message):
+        Agent(harness=harness, web_search=setting, options={"command": ["echo"]})
+
+
+def test_artifact_contract_paths_resolve_beside_the_config(tmp_path: Path) -> None:
+    write(tmp_path / "schemas/report.json", '{"type":"object"}')
+    config = write(tmp_path / "agent.yaml", """
+harness: claude
+artifact_excludes: [__pycache__, "*.pyc"]
+output_schema: {report.json: schemas/report.json}
+sandbox:
+  setup_commands: ["make build"]
+  workspace_excludes: [.git, build/]
+""")
+    agent = Agent.load(config)
+    assert agent.output_schema == {"report.json": tmp_path / "schemas/report.json"}
+    assert agent.sandbox.setup_commands == ("make build",)
+    assert agent.sandbox.workspace_excludes == (".git", "build/")
+    assert Agent.from_dict(agent.to_dict()) == agent
+    assert "artifact_excludes" not in Agent(harness="claude").to_dict()
+    assert "setup_commands" not in Sandbox().to_dict()
+
+
+def test_invalid_contracts_fail_before_running(tmp_path: Path) -> None:
+    schema = write(tmp_path / "schema.json", '{"type":"not-a-type"}')
+    with pytest.raises(ConfigError, match="invalid output_schema"):
+        Agent(harness="claude", output_schema={"report.json": schema})
+    schema.write_text('{"type":"object"}')
+    with pytest.raises(ConfigError, match="non-excluded artifact"):
+        Agent(harness="claude", output_schema={"report.json": schema}, artifact_excludes="*.json")
+    with pytest.raises(ValueError, match="setup_commands"):
+        Sandbox(setup_commands=["echo hi", ""])
+    with pytest.raises(ValueError, match="workspace_excludes"):
+        Sandbox(workspace_excludes=[False])

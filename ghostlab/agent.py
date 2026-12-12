@@ -29,13 +29,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
 
-from ._util import load_file
+from ._util import is_excluded, load_file, path_patterns
 from .sandbox import Sandbox
 
 if TYPE_CHECKING:
     from .session import Result, Session
 
-HARNESSES = ("claude", "codex", "copilot", "opencode", "command")
+HARNESSES = ("claude", "codex", "copilot", "opencode", "command", "openai-compatible")
 
 
 class ConfigError(ValueError):
@@ -138,6 +138,10 @@ class Agent:
     timeout: int = 900
     artifacts: tuple[str, ...] = ()  # paths to extract after each turn; () extracts nothing
     sandbox: Sandbox = field(default_factory=Sandbox)
+    web_search: bool | Mapping[str, str] | None = None
+    artifact_excludes: tuple[str, ...] = ()
+    output_schema: Mapping[str, Path] = field(default_factory=dict)
+    token_trace: bool = False
 
     def __post_init__(self) -> None:
         # Accept plain values from Python callers; config files go through from_dict.
@@ -148,6 +152,7 @@ class Agent:
             "instruction_files": tuple(Path(p) for p in self.instruction_files),
             "workspace": _resolve(self.workspace, cwd) if self.workspace else None,
             "artifacts": _artifact_paths(self.artifacts),
+            "artifact_excludes": path_patterns(self.artifact_excludes, "artifact_excludes"),
             "sandbox": self.sandbox if isinstance(self.sandbox, Sandbox)
             else Sandbox.from_dict(self.sandbox, cwd),
         }
@@ -159,8 +164,71 @@ class Agent:
             )
         if self.harness == "command" and not self.options.get("command"):
             raise ConfigError("harness 'command' needs options.command (the argv to run)")
+        if self.harness == "openai-compatible":
+            from ._openai import configuration
+
+            if self.mcps:
+                raise ConfigError("openai-compatible supports workspace tools, not MCP servers")
+            try:
+                configuration(self.model, self.options)
+            except ValueError as exc:
+                raise ConfigError(str(exc)) from exc
         if self.workspace is not None and not self.workspace.is_dir():
             raise ConfigError(f"workspace directory not found: {self.workspace}")
+        if not isinstance(self.output_schema, Mapping):
+            raise ConfigError("output_schema must map artifact paths to JSON Schema files")
+        schemas = {}
+        for name, schema in self.output_schema.items():
+            if not isinstance(name, str):
+                raise ConfigError("output_schema keys must be artifact paths")
+            name = _artifact_paths(name)[0]
+            if name == "all" or name.endswith("/") or is_excluded(name, self.artifact_excludes):
+                raise ConfigError(f"output_schema needs a non-excluded artifact file: {name!r}")
+            path = _resolve(schema, cwd)
+            from jsonschema.exceptions import SchemaError
+
+            from .contracts import load_schema
+
+            try:
+                load_schema(path)
+            except (OSError, ValueError, SchemaError) as exc:
+                raise ConfigError(f"invalid output_schema for {name!r}: {exc}") from exc
+            schemas[name] = path
+        object.__setattr__(self, "output_schema", schemas)
+        if type(self.token_trace) is not bool:
+            raise ConfigError("token_trace must be true or false")
+        if self.token_trace:
+            from .traces import TOKEN_TRACE_ARTIFACT
+
+            if any(Path(path.strip("/")).as_posix() == TOKEN_TRACE_ARTIFACT
+                   for path in (*self.artifacts, *self.output_schema)):
+                raise ConfigError(f"{TOKEN_TRACE_ARTIFACT} is reserved when token_trace is enabled")
+        if self.web_search is not None:
+            if type(self.web_search) is not bool and not (
+                isinstance(self.web_search, Mapping)
+                and set(self.web_search) == {"mode"}
+                and self.web_search["mode"] in ("live", "cached")
+            ):
+                raise ConfigError("web_search must be true, false, or {mode: live|cached}")
+            if self.harness == "command":
+                raise ConfigError("web_search cannot control an arbitrary command harness")
+            if self.web_search_mode == "cached" and self.harness != "codex":
+                raise ConfigError("web_search mode 'cached' is only supported by codex")
+            if self.web_search_mode == "live" and self.harness == "copilot":
+                raise ConfigError(
+                    "copilot does not provide reliable headless web search; "
+                    "use claude, codex, or opencode, or omit web_search"
+                )
+            if self.web_search_mode == "live" and self.harness == "openai-compatible":
+                raise ConfigError("openai-compatible has no portable native web-search API; use another harness")
+
+    @property
+    def web_search_mode(self) -> str:
+        if self.web_search is None:
+            return ""
+        if isinstance(self.web_search, Mapping):
+            return self.web_search["mode"]
+        return "live" if self.web_search else "disabled"
 
     # -- construction ------------------------------------------------------ #
     @classmethod
@@ -199,6 +267,10 @@ class Agent:
         data["skills"] = tuple(_skill_path(item, base) for item in data.get("skills") or [])
         if data.get("workspace"):
             data["workspace"] = _resolve(data["workspace"], base)
+        if isinstance(data.get("output_schema"), Mapping):
+            data["output_schema"] = {
+                name: _resolve(schema, base) for name, schema in data["output_schema"].items()
+            }
         if "sandbox" in data and not isinstance(data["sandbox"], Sandbox):
             data["sandbox"] = Sandbox.from_dict(data["sandbox"], base)
         return cls(**data)
@@ -226,6 +298,11 @@ class Agent:
             "timeout": self.timeout, "sandbox": self.sandbox.to_dict(),
             # Omitted when unset, so existing call caches keep their fingerprints.
             **({"artifacts": list(self.artifacts)} if self.artifacts else {}),
+            **({"web_search": self.web_search} if self.web_search is not None else {}),
+            **({"artifact_excludes": list(self.artifact_excludes)} if self.artifact_excludes else {}),
+            **({"output_schema": {name: str(path) for name, path in self.output_schema.items()}}
+               if self.output_schema else {}),
+            **({"token_trace": True} if self.token_trace else {}),
         }
 
     # -- running ----------------------------------------------------------- #

@@ -6,8 +6,10 @@
 pip install ghostlab          # Python 3.10+
 ```
 
-You also need the CLI of at least one harness (`claude`, `codex`, `copilot`,
-or `opencode`). For sandboxed runs, install
+For CLI harnesses, also install `claude`, `codex`, `copilot`, or `opencode`.
+Alternatively, use the [native OpenAI-compatible harness](agents.md#local-models-and-openai-compatible-apis)
+with a local or hosted Chat Completions endpoint; no coding CLI is required.
+For sandboxed runs, install
 [NVIDIA OpenShell](https://docs.nvidia.com/openshell/latest/) and check it
 with `openshell status`.
 

@@ -31,6 +31,13 @@ ghostlab exec --agent agent.yaml "Build the report" --artifact report.md --artif
 
 The answer goes to stdout, and the status line and run directory go to stderr.
 
+The agent config can also select `harness: openai-compatible` for local or
+hosted Chat Completions APIs, portable `web_search` controls, setup/exclusion
+settings, `output_schema` contracts, and `token_trace` capture. See the
+[agent reference](agents.md) for those options. Contract failures exit `1`;
+unsupported capabilities are configuration errors (exit `2`). `--json` includes
+optional failure metadata and a reference to any captured token trace.
+
 ## `ghostlab run`
 
 ```bash

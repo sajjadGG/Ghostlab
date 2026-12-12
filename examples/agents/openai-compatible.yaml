@@ -1,0 +1,14 @@
+# A local OpenAI-compatible Chat Completions endpoint, without a coding CLI.
+name: local-model-helper
+harness: openai-compatible
+model: qwen3:8b
+instructions: Be concise and precise.
+options:
+  base_url: http://localhost:11434/v1
+  tools: [read_file, list_files]
+  # api_key_env: OPENAI_API_KEY
+  # Enable write_file and run_command only for a trusted model or in OpenShell.
+timeout: 600
+sandbox:
+  backend: local
+  workspace_excludes: [__pycache__, "*.pyc"]

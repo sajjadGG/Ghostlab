@@ -16,15 +16,20 @@ be asked for, and an OpenShell failure never falls back to it.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
+
+from ._util import is_excluded, network_endpoint, path_patterns
 
 SANDBOX_ROOT = "/sandbox"
 MCP_ROOT = "/sandbox/mcp"
@@ -38,11 +43,15 @@ TURN_MARKER = f"{SANDBOX_ROOT}/.ghostlab-turn"
 
 
 class SandboxError(RuntimeError):
-    """A classified sandbox lifecycle failure (never the agent's fault)."""
+    """A classified sandbox failure; the phase determines its context."""
 
-    def __init__(self, kind: str, detail: str) -> None:
+    def __init__(self, kind: str, detail: str, *, phase: str = "",
+                 oom_killed: bool | None = None, signal: int | None = None) -> None:
         self.kind = kind
         self.detail = detail
+        self.phase = phase
+        self.oom_killed = oom_killed
+        self.signal = signal
         super().__init__(f"{kind}: {detail}")
 
 
@@ -62,6 +71,9 @@ class Sandbox:
     keep: bool = False
     bin: str = ""
     startup_timeout: int = 300
+    setup_commands: tuple[str, ...] = ()
+    workspace_excludes: tuple[str, ...] = ()
+    egress_endpoints: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.backend not in ("openshell", "local"):
@@ -69,6 +81,20 @@ class Sandbox:
         for _, target in self.uploads:
             if not (target == SANDBOX_ROOT or target.startswith(SANDBOX_ROOT + "/")):
                 raise ValueError(f"upload targets must be under {SANDBOX_ROOT}: {target!r}")
+        commands = [self.setup_commands] if isinstance(self.setup_commands, str) else self.setup_commands
+        if not isinstance(commands, (list, tuple)) or any(
+            not isinstance(command, str) or not command.strip() for command in commands
+        ):
+            raise ValueError("setup_commands must be a command string or a list of non-empty strings")
+        object.__setattr__(self, "setup_commands", tuple(commands))
+        object.__setattr__(self, "workspace_excludes",
+                           path_patterns(self.workspace_excludes, "workspace_excludes"))
+        endpoints = [self.egress_endpoints] if isinstance(self.egress_endpoints, str) else self.egress_endpoints
+        if not isinstance(endpoints, (list, tuple)):
+            raise ValueError("egress_endpoints must be an endpoint or a list of endpoints")
+        for endpoint in endpoints:
+            network_endpoint(endpoint)
+        object.__setattr__(self, "egress_endpoints", tuple(dict.fromkeys(endpoints)))
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | str, base: Path) -> "Sandbox":
@@ -108,6 +134,9 @@ class Sandbox:
             "uploads": [{"source": str(s), "target": t} for s, t in self.uploads],
             "files": {remote: str(local) for remote, local in self.files.items()},
             "cpu": self.cpu, "memory": self.memory, "keep": self.keep,
+            **({"setup_commands": list(self.setup_commands)} if self.setup_commands else {}),
+            **({"workspace_excludes": list(self.workspace_excludes)} if self.workspace_excludes else {}),
+            **({"egress_endpoints": list(self.egress_endpoints)} if self.egress_endpoints else {}),
         }
 
 
@@ -117,6 +146,10 @@ class Completed:
     stdout: str
     stderr: str
     timed_out: bool = False
+    failure_kind: str = ""
+    oom_killed: bool | None = None
+    signal: int | None = None
+    resource_error: str = ""
 
 
 class Box(Protocol):
@@ -126,29 +159,53 @@ class Box(Protocol):
     def inside(self, host_path: Any) -> str: ...
     def run(self, argv: Sequence[str], *, stdin: str | None, env: Mapping[str, str],
             timeout: int) -> Completed: ...
-    def fetch(self, path: str, dest: Path) -> None: ...
+    def fetch(self, path: str, dest: Path, *, excludes: Sequence[str] = ()) -> None: ...
     def mark(self) -> None: ...
     def changed(self) -> list[str]: ...
     def close(self) -> None: ...
 
 
-def _text(value: Any) -> str:
-    return value.decode(errors="replace") if isinstance(value, bytes) else (value or "")
-
-
 def _subprocess(argv: Sequence[str], *, stdin: str | None, env: Mapping[str, str] | None,
                 cwd: str | None, timeout: int) -> Completed:
     try:
-        done = subprocess.run(
-            list(argv), input=stdin, text=True, capture_output=True, env=env,
-            cwd=cwd, timeout=timeout, check=False,
-            **({} if stdin is not None else {"stdin": subprocess.DEVNULL}),
-        )
-    except subprocess.TimeoutExpired as exc:
-        return Completed(124, _text(exc.stdout), _text(exc.stderr), timed_out=True)
+        with subprocess.Popen(
+            list(argv), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+            cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            start_new_session=os.name == "posix",
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(stdin, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    if os.name == "posix":
+                        os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
+                except ProcessLookupError:
+                    pass  # the process exited between the timeout and the kill
+                stdout, stderr = process.communicate()
+                return Completed(124, stdout, stderr, timed_out=True)
     except FileNotFoundError as exc:
         return Completed(127, "", f"harness binary not found: {exc.filename or exc}")
-    return Completed(done.returncode, done.stdout, done.stderr)
+    return Completed(process.returncode, stdout, stderr)
+
+
+def _signal_failure(done: Completed, *, remote: bool = False) -> None:
+    number = -done.exit_code if done.exit_code < 0 else (
+        done.exit_code - 128 if remote and done.exit_code > 128 else 0
+    )
+    if number in signal.valid_signals():
+        done.signal = number
+        done.failure_kind = "cpu_limit" if number == getattr(signal, "SIGXCPU", None) else "signal"
+
+
+def _copy_ignore(root: Path, patterns: Sequence[str], prefix: str = ""):
+    def ignore(folder: str, names: list[str]) -> list[str]:
+        relative = Path(folder).relative_to(root)
+        return [name for name in names
+                if is_excluded((Path(prefix) / relative / name).as_posix(), patterns)]
+
+    return ignore
 
 
 class LocalBox:
@@ -170,13 +227,16 @@ class LocalBox:
 
     def start(self) -> None:
         if self.path is not None:
+            if not self.workdir:
+                raise SandboxError("sandbox_setup_failed", "workspace copy did not finish; start a new session")
             return
         self.path = Path(tempfile.mkdtemp(prefix="ghostlab-")) / (
             self.source.name if self.source else "workspace")
         if self.source is None:
             self.path.mkdir()
         else:
-            shutil.copytree(self.source, self.path, symlinks=True)
+            shutil.copytree(self.source, self.path, symlinks=True,
+                            ignore=_copy_ignore(self.source, self.sandbox.workspace_excludes))
         self.workdir = str(self.path)
 
     def inside(self, host_path: Any) -> str:
@@ -185,15 +245,19 @@ class LocalBox:
     def run(self, argv: Sequence[str], *, stdin: str | None, env: Mapping[str, str],
             timeout: int) -> Completed:
         merged = {**os.environ, **env}
-        return _subprocess(argv, stdin=stdin, env=merged, cwd=self.workdir, timeout=timeout)
+        done = _subprocess(argv, stdin=stdin, env=merged, cwd=self.workdir, timeout=timeout)
+        if not done.timed_out:
+            _signal_failure(done)
+        return done
 
-    def fetch(self, path: str, dest: Path) -> None:
+    def fetch(self, path: str, dest: Path, *, excludes: Sequence[str] = ()) -> None:
         source = Path(self.workdir) / path
         if not source.exists() and not source.is_symlink():
             raise SandboxError(PATH_MISSING, f"no such file in workspace: {path}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         if source.is_dir():
-            shutil.copytree(source, dest, symlinks=True, dirs_exist_ok=True)
+            shutil.copytree(source, dest, symlinks=True, dirs_exist_ok=True,
+                            ignore=_copy_ignore(source, excludes, path.strip("/")))
         else:
             shutil.copy2(source, dest)
 
@@ -279,15 +343,18 @@ def program_uploads(command: Sequence[str]) -> list[Path]:
 
 
 def render_egress_policy(hosts: Sequence[str], binaries: Sequence[str]) -> str:
-    """A least-privilege OpenShell policy allowing only ``hosts`` on 443."""
-    endpoints = "\n".join(f"      - host: {h}\n        port: 443" for h in dict.fromkeys(hosts))
+    """A least-privilege OpenShell policy for explicit HTTP(S) endpoints."""
+    endpoints = "\n".join(
+        f"      - host: {json.dumps(host)}\n        port: {port}"
+        for host, port in dict.fromkeys(network_endpoint(value) for value in hosts)
+    )
     paths = "\n".join(f"      - path: {b}" for b in binaries)
     return (
         "# Generated by Ghostlab: egress for the agent's model provider only.\n"
         "version: 1\n\n"
         "filesystem_policy:\n"
         "  include_workdir: true\n"
-        "  read_only: [/usr, /lib, /proc, /dev/urandom, /app, /etc, /var/log]\n"
+        "  read_only: [/usr, /lib, /proc, /sys/fs/cgroup, /dev/urandom, /app, /etc, /var/log]\n"
         "  read_write: [/sandbox, /tmp, /dev/null, /opt/agent]\n\n"
         "landlock:\n"
         "  compatibility: best_effort\n\n"
@@ -329,6 +396,7 @@ class OpenShellBox:
         self.run_dir = run_dir
         self.name = f"{re.sub(r'[^a-z0-9-]+', '-', name.lower()).strip('-') or 'ghostlab'}-{uuid.uuid4().hex[:8]}"
         self.created = False
+        self.source = workspace.resolve() if workspace is not None else None
         uploads: list[tuple[Path, str]] = list(sandbox.uploads)
         self.workdir = SANDBOX_ROOT
         if workspace is not None:
@@ -402,21 +470,27 @@ class OpenShellBox:
             if not Path(self.policy).is_file():
                 raise SandboxError("sandbox_policy_missing", str(self.policy))
             argv += ["--policy", str(self.policy)]
-        for source, target in self.uploads:
-            if not source.exists():
-                raise SandboxError("sandbox_upload_missing", str(source))
-            argv += ["--upload", f"{source}:{target}"]
-        if self.uploads:
-            # OpenShell applies .gitignore to uploads by default, which drops
-            # exactly what a server needs at runtime (node_modules, .venv).
-            argv.append("--no-git-ignore")
-        argv += ["--", "/bin/true"]
-        try:
-            self._call(argv, timeout=self.sandbox.startup_timeout)
-        except SandboxError:
-            # Creation can fail after the gateway allocated the sandbox.
-            self._call([self.binary, "sandbox", "delete", self.name], timeout=60, check=False)
-            raise
+        with ExitStack() as stack:
+            for source, target in self.uploads:
+                if not source.exists():
+                    raise SandboxError("sandbox_upload_missing", str(source))
+                upload = source
+                if source.resolve() == self.source and self.sandbox.workspace_excludes:
+                    staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ghostlab-upload-")))
+                    upload = staging / source.name
+                    shutil.copytree(source, upload, symlinks=True,
+                                    ignore=_copy_ignore(source, self.sandbox.workspace_excludes))
+                argv += ["--upload", f"{upload}:{target}"]
+            if self.uploads:
+                # Runtime dependencies may be gitignored; exclusions are explicit instead.
+                argv.append("--no-git-ignore")
+            argv += ["--", "/bin/true"]
+            try:
+                self._call(argv, timeout=self.sandbox.startup_timeout)
+            except SandboxError:
+                # Creation can fail after the gateway allocated the sandbox.
+                self._call([self.binary, "sandbox", "delete", self.name], timeout=60, check=False)
+                raise
         self.created = True
         try:
             for remote, local in self.sandbox.files.items():
@@ -451,11 +525,72 @@ class OpenShellBox:
     def run(self, argv: Sequence[str], *, stdin: str | None, env: Mapping[str, str],
             timeout: int) -> Completed:
         self.start()
-        return self._exec(argv, stdin=stdin, env=env, timeout=timeout)
+        before, probe_error = self._oom_count()
+        marker = f"ghostlab-exit-{uuid.uuid4().hex}"
+        wrapper = '"$@"; code=$?; printf "\\n' + marker + ':%s\\n" "$code" >&2; exit "$code"'
+        done = self._exec(["/bin/sh", "-c", wrapper, "ghostlab", *argv],
+                          stdin=stdin, env=env, timeout=timeout)
+        match = re.search(rf"\n{marker}:(\d+)\n?$", done.stderr)
+        if match:
+            done.stderr = done.stderr[:match.start()]
+            done.exit_code = int(match.group(1))
+            _signal_failure(done, remote=True)
+        elif done.exit_code == 124:
+            done.timed_out = True
+        elif not done.timed_out:
+            done.failure_kind = "sandbox_exec_failed"
+            if not done.stderr.strip():
+                done.stderr = "OpenShell exec ended without a remote completion marker"
+        if done.exit_code != 0 and not done.timed_out:
+            if before is not None:
+                after, probe_error = self._oom_count()
+                if after is not None and after >= before:
+                    done.oom_killed = after > before
+                elif after is not None:
+                    probe_error = "OOM counter reset during execution"
+            done.resource_error = probe_error
+            if done.oom_killed:
+                done.failure_kind = "oom_killed"
+        return done
 
-    def fetch(self, path: str, dest: Path) -> None:
+    def _oom_count(self) -> tuple[int | None, str]:
+        probe = self._exec([
+            "/bin/sh", "-c",
+            'for file in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory/memory.oom_control; do '
+            'if [ -r "$file" ]; then cat "$file"; exit; fi; done; '
+            "echo 'OOM counters unavailable' >&2; exit 1",
+        ], stdin=None, env={}, timeout=10)
+        match = re.search(r"^oom_kill\s+(\d+)$", probe.stdout, re.MULTILINE)
+        if probe.exit_code == 0 and match:
+            return int(match.group(1)), ""
+        return None, (probe.stderr.strip() or "OOM counter unavailable")[:300]
+
+    def fetch(self, path: str, dest: Path, *, excludes: Sequence[str] = ()) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         remote = path if path.startswith("/") else f"{self.workdir}/{path}"
+        if excludes:
+            listing = self._exec([
+                "/bin/sh", "-c",
+                'if [ -d "$1" ] && [ ! -L "$1" ]; then '
+                'cd "$1" && find . -type d -print0 && printf "\\0" && '
+                'find . \\( -type f -o -type l \\) -print0; else exit 42; fi',
+                "sh", remote,
+            ], stdin=None, env={}, timeout=120)
+            if listing.exit_code == 0:
+                dest.mkdir(parents=True, exist_ok=True)
+                directories, _, files = listing.stdout.partition("\0\0")
+                for folder in directories.split("\0"):
+                    if folder and not is_excluded((Path(path.strip("/")) / folder).as_posix(), excludes):
+                        (dest / folder).mkdir(parents=True, exist_ok=True)
+                for file in files.split("\0"):
+                    if not file:
+                        continue
+                    relative = Path(file)
+                    if not is_excluded((Path(path.strip("/")) / relative).as_posix(), excludes):
+                        self.fetch(f"{remote}/{relative.as_posix()}", dest / relative)
+                return
+            if listing.exit_code != 42:
+                raise SandboxError("sandbox_download_failed", listing.stderr or "could not list artifact")
         done = self._call([self.binary, "sandbox", "download", self.name, remote, str(dest)],
                           check=False)
         if done.exit_code != 0:
