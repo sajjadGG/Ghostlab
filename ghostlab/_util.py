@@ -6,8 +6,9 @@ import json
 import os
 import re
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 
 def utc_now() -> str:
@@ -48,6 +49,27 @@ def write_json(path: Path, data: Any) -> None:
 
 def read_json(path: Path) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def path_patterns(value: Any, name: str) -> tuple[str, ...]:
+    values = [value] if isinstance(value, str) else value
+    if not isinstance(values, (list, tuple)) or any(
+        not isinstance(p, str) or not p.strip() or ".." in Path(p).parts for p in values
+    ):
+        raise ValueError(f"{name} must be a path glob or a list of non-empty path globs without '..'")
+    return tuple(dict.fromkeys(values))
+
+
+def is_excluded(path: str, patterns: Sequence[str]) -> bool:
+    parts = Path(path.strip("/")).parts
+    ancestors = ["/".join(parts[:end]) for end in range(1, len(parts) + 1)]
+    for pattern in patterns:
+        pattern = pattern.strip("/")
+        candidates = parts if "/" not in pattern else ancestors
+        variants = (pattern, pattern[3:]) if pattern.startswith("**/") else (pattern,)
+        if any(fnmatchcase(candidate, variant) for candidate in candidates for variant in variants):
+            return True
+    return False
 
 
 def canonical(value: Any) -> str:

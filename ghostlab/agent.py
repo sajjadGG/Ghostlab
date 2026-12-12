@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
 
-from ._util import load_file
+from ._util import is_excluded, load_file, path_patterns
 from .sandbox import Sandbox
 
 if TYPE_CHECKING:
@@ -139,6 +139,8 @@ class Agent:
     artifacts: tuple[str, ...] = ()  # paths to extract after each turn; () extracts nothing
     sandbox: Sandbox = field(default_factory=Sandbox)
     web_search: bool | Mapping[str, str] | None = None
+    artifact_excludes: tuple[str, ...] = ()
+    output_schema: Mapping[str, Path] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         # Accept plain values from Python callers; config files go through from_dict.
@@ -149,6 +151,7 @@ class Agent:
             "instruction_files": tuple(Path(p) for p in self.instruction_files),
             "workspace": _resolve(self.workspace, cwd) if self.workspace else None,
             "artifacts": _artifact_paths(self.artifacts),
+            "artifact_excludes": path_patterns(self.artifact_excludes, "artifact_excludes"),
             "sandbox": self.sandbox if isinstance(self.sandbox, Sandbox)
             else Sandbox.from_dict(self.sandbox, cwd),
         }
@@ -162,6 +165,26 @@ class Agent:
             raise ConfigError("harness 'command' needs options.command (the argv to run)")
         if self.workspace is not None and not self.workspace.is_dir():
             raise ConfigError(f"workspace directory not found: {self.workspace}")
+        if not isinstance(self.output_schema, Mapping):
+            raise ConfigError("output_schema must map artifact paths to JSON Schema files")
+        schemas = {}
+        for name, schema in self.output_schema.items():
+            if not isinstance(name, str):
+                raise ConfigError("output_schema keys must be artifact paths")
+            name = _artifact_paths(name)[0]
+            if name == "all" or name.endswith("/") or is_excluded(name, self.artifact_excludes):
+                raise ConfigError(f"output_schema needs a non-excluded artifact file: {name!r}")
+            path = _resolve(schema, cwd)
+            from jsonschema.exceptions import SchemaError
+
+            from .contracts import load_schema
+
+            try:
+                load_schema(path)
+            except (OSError, ValueError, SchemaError) as exc:
+                raise ConfigError(f"invalid output_schema for {name!r}: {exc}") from exc
+            schemas[name] = path
+        object.__setattr__(self, "output_schema", schemas)
         if self.web_search is not None:
             if type(self.web_search) is not bool and not (
                 isinstance(self.web_search, Mapping)
@@ -224,6 +247,10 @@ class Agent:
         data["skills"] = tuple(_skill_path(item, base) for item in data.get("skills") or [])
         if data.get("workspace"):
             data["workspace"] = _resolve(data["workspace"], base)
+        if isinstance(data.get("output_schema"), Mapping):
+            data["output_schema"] = {
+                name: _resolve(schema, base) for name, schema in data["output_schema"].items()
+            }
         if "sandbox" in data and not isinstance(data["sandbox"], Sandbox):
             data["sandbox"] = Sandbox.from_dict(data["sandbox"], base)
         return cls(**data)
@@ -252,6 +279,9 @@ class Agent:
             # Omitted when unset, so existing call caches keep their fingerprints.
             **({"artifacts": list(self.artifacts)} if self.artifacts else {}),
             **({"web_search": self.web_search} if self.web_search is not None else {}),
+            **({"artifact_excludes": list(self.artifact_excludes)} if self.artifact_excludes else {}),
+            **({"output_schema": {name: str(path) for name, path in self.output_schema.items()}}
+               if self.output_schema else {}),
         }
 
     # -- running ----------------------------------------------------------- #

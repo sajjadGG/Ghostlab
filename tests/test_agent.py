@@ -112,3 +112,35 @@ def test_web_search_round_trips_without_changing_unset_configs(setting, mode) ->
 def test_invalid_or_unsupported_web_search_fails_clearly(harness, setting, message) -> None:
     with pytest.raises(ConfigError, match=message):
         Agent(harness=harness, web_search=setting, options={"command": ["echo"]})
+
+
+def test_artifact_contract_paths_resolve_beside_the_config(tmp_path: Path) -> None:
+    write(tmp_path / "schemas/report.json", '{"type":"object"}')
+    config = write(tmp_path / "agent.yaml", """
+harness: claude
+artifact_excludes: [__pycache__, "*.pyc"]
+output_schema: {report.json: schemas/report.json}
+sandbox:
+  setup_commands: ["make build"]
+  workspace_excludes: [.git, build/]
+""")
+    agent = Agent.load(config)
+    assert agent.output_schema == {"report.json": tmp_path / "schemas/report.json"}
+    assert agent.sandbox.setup_commands == ("make build",)
+    assert agent.sandbox.workspace_excludes == (".git", "build/")
+    assert Agent.from_dict(agent.to_dict()) == agent
+    assert "artifact_excludes" not in Agent(harness="claude").to_dict()
+    assert "setup_commands" not in Sandbox().to_dict()
+
+
+def test_invalid_contracts_fail_before_running(tmp_path: Path) -> None:
+    schema = write(tmp_path / "schema.json", '{"type":"not-a-type"}')
+    with pytest.raises(ConfigError, match="invalid output_schema"):
+        Agent(harness="claude", output_schema={"report.json": schema})
+    schema.write_text('{"type":"object"}')
+    with pytest.raises(ConfigError, match="non-excluded artifact"):
+        Agent(harness="claude", output_schema={"report.json": schema}, artifact_excludes="*.json")
+    with pytest.raises(ValueError, match="setup_commands"):
+        Sandbox(setup_commands=["echo hi", ""])
+    with pytest.raises(ValueError, match="workspace_excludes"):
+        Sandbox(workspace_excludes=[False])

@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
-from ._util import extract_json, read_json, utc_now, write_json, write_text
+from ._util import extract_json, is_excluded, read_json, utc_now, write_json, write_text
 from .harnesses import HARNESSES, Invocation
 from .sandbox import ALL_ARTIFACTS, PATH_MISSING, Box, Completed, LocalBox, OpenShellBox, SandboxError
 
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 COMPLETED = "completed"
 STATUSES = (COMPLETED, "agent_error", "timed_out", "model_unavailable", "sandbox_error",
-            "harness_error")
+            "harness_error", "output_contract_failed")
 
 # Provider-side failures a harness reports on stderr or in-stream.
 _MODEL_OUTAGE = (
@@ -66,6 +66,7 @@ class Result:
     artifacts: list[str] = field(default_factory=list)
     missing_artifacts: list[str] = field(default_factory=list)
     started_at: str = ""
+    output_errors: dict[str, str] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -82,7 +83,10 @@ class Result:
         return extract_json(self.answer)
 
     def to_dict(self) -> dict[str, Any]:
-        return {**asdict(self), "dir": str(self.dir)}
+        data = {**asdict(self), "dir": str(self.dir)}
+        if not self.output_errors:
+            data.pop("output_errors")
+        return data
 
     @classmethod
     def load(cls, directory: Path) -> "Result":
@@ -123,6 +127,8 @@ class Session:
         self.session_id = ""
         self.turns = 0
         self._base: Invocation | None = None
+        self._prepared = False
+        self._setup_error: SandboxError | None = None
         self.box: Box = self._make_box()
 
     def _make_box(self) -> Box:
@@ -148,6 +154,30 @@ class Session:
         except SandboxError:
             pass  # teardown must never mask the turn's own outcome
 
+    def _prepare(self) -> None:
+        if self._setup_error is not None:
+            raise self._setup_error
+        self.box.start()
+        if self._prepared:
+            return
+        env = {k: os.path.expandvars(v) for k, v in self.agent.env.items()}
+        try:
+            for index, command in enumerate(self.agent.sandbox.setup_commands, 1):
+                done = self.box.run(["/bin/sh", "-c", command], stdin=None, env=env,
+                                    timeout=self.agent.sandbox.startup_timeout)
+                write_text(self.run_dir / f"setup-{index}.stdout.txt", done.stdout)
+                write_text(self.run_dir / f"setup-{index}.stderr.txt", done.stderr)
+                if done.exit_code != 0 or done.timed_out:
+                    kind = "sandbox_setup_timeout" if done.timed_out else "sandbox_setup_command_failed"
+                    detail = (done.stderr or done.stdout).strip()[-500:]
+                    raise SandboxError(
+                        kind, f"setup command {index} exited with code {done.exit_code}: {detail}"
+                    )
+        except SandboxError as exc:
+            self._setup_error = exc
+            raise
+        self._prepared = True
+
     def send(self, prompt: str, *, collect: Sequence[str] = ()) -> Result:
         """Send one message; the first turn carries the agent's instructions and skills."""
         if not prompt.strip():
@@ -164,7 +194,7 @@ class Session:
         clock = time.monotonic()
         done = Completed(125, "", "")
         try:
-            self.box.start()
+            self._prepare()
             if ALL_ARTIFACTS in self.agent.artifacts:
                 self.box.mark()
             if self._base is None:
@@ -192,6 +222,7 @@ class Session:
                 except SandboxError as exc:
                     result.error = (result.error + f"; could not collect {path}: {exc.detail}")[:500]
             self._extract(result, turn_dir / "artifacts")
+            self._validate_output(result)
         except SandboxError as exc:
             result.status, result.error = "sandbox_error", str(exc)[:500]
         result.session_id = self.session_id
@@ -212,7 +243,7 @@ class Session:
         is listed in ``result.missing_artifacts`` rather than failing the turn.
         """
         wanted: list[str] = []
-        for path in self.agent.artifacts:
+        for path in (*self.agent.artifacts, *self.agent.output_schema):
             if path != ALL_ARTIFACTS:
                 wanted.append(path)
                 continue
@@ -222,12 +253,35 @@ class Session:
                 result.error = (result.error + f"; could not list written files: {exc.detail}"
                                 ).lstrip("; ")[:500]
         for path in dict.fromkeys(wanted):
+            if is_excluded(path, self.agent.artifact_excludes):
+                continue
             name = path.strip("/") or "root"
             try:
-                self.box.fetch(path, dest / name)
+                self.box.fetch(path, dest / name, excludes=self.agent.artifact_excludes)
                 result.artifacts.append(name)
             except SandboxError as exc:
                 if exc.kind != PATH_MISSING:
                     result.error = (result.error + f"; could not extract {path}: {exc.detail}"
                                     ).lstrip("; ")[:500]
                 result.missing_artifacts.append(path)
+
+    def _validate_output(self, result: Result) -> None:
+        if not self.agent.output_schema:
+            return
+        from jsonschema.exceptions import ValidationError
+        from referencing.exceptions import Unresolvable
+
+        from .contracts import load_schema
+
+        for name, schema in self.agent.output_schema.items():
+            path = result.dir / "artifacts" / name.strip("/")
+            try:
+                value = read_json(path)
+                load_schema(schema).validate(value)
+            except (OSError, ValueError, ValidationError, Unresolvable) as exc:
+                result.output_errors[name] = str(exc)[:1000]
+        if result.output_errors:
+            if result.ok:
+                result.status = "output_contract_failed"
+            detail = "; ".join(f"{name}: {error}" for name, error in result.output_errors.items())
+            result.error = (result.error + "; " + detail).lstrip("; ")[:500]

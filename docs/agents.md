@@ -19,6 +19,8 @@ workspace: repo                      # a directory the agent works on (always a 
 env: {API_BASE: "${API_BASE}"}       # extra environment; ${VAR} expands on the host
 timeout: 900                         # seconds per turn
 artifacts: [REVIEW.md, reports/]     # files/folders to extract after each turn, or `all`
+artifact_excludes: [__pycache__, "*.pyc"]  # optional; default: no exclusions
+output_schema: {reports/result.json: schemas/result.json}  # optional JSON Schema files
 options: {}                          # harness-specific settings, below
 sandbox: {backend: openshell}        # where it runs, below
 ```
@@ -68,17 +70,40 @@ listed in `result.missing_artifacts`; it does not fail the turn, so check that
 list when an output is required. In a multi-turn session each turn extracts
 into its own directory, and `all` means the files written during that turn.
 
+`artifact_excludes` filters both `all` and explicitly requested folders,
+including their descendants. A bare glob (for example `__pycache__` or `*.pyc`)
+matches any path component; a glob containing `/` matches the artifact path
+relative to the workspace. `**/` also matches at the root. Excluded entries
+are not reported as missing. `collect` is a separate, unfiltered copy operation.
+Exclusions default to empty to preserve existing extraction behavior.
+
+### Output contracts
+
+`output_schema` maps required JSON artifact paths to JSON Schema files. Schema
+paths resolve beside the agent config, and each artifact is automatically
+extracted even when not separately listed in `artifacts`. Schemas are checked
+before execution. Validation supports JSON Schema dialects recognized by
+`jsonschema` and in-document references; external references are never fetched
+over the network.
+
+A missing file, invalid JSON, or schema mismatch sets
+`status: output_contract_failed` and records path-specific `output_errors`.
+If the agent already failed, its original status is preserved and validation
+errors are attached. Without `output_schema`, missing artifacts still do not
+fail a turn. Required contract outputs cannot also be excluded.
+
 ### Result
 
 | Field | Meaning |
 | --- | --- |
-| `status` | `completed`, `agent_error`, `timed_out`, `model_unavailable`, `sandbox_error`, `harness_error` |
+| `status` | `completed`, `agent_error`, `timed_out`, `model_unavailable`, `sandbox_error`, `harness_error`, `output_contract_failed` |
 | `ok` | `status == "completed"` |
 | `answer` | the agent's final message |
 | `json()` | the JSON value in the answer (tolerates prose and code fences) |
 | `check()` | returns the result, or raises `AgentError` if it did not complete |
 | `tool_calls` / `builtin_calls` | MCP calls and built-in tool calls: server, tool, status, arguments, result, error |
 | `artifacts` / `missing_artifacts` | paths extracted into `artifacts/`, and requested paths that did not exist |
+| `output_errors` | optional mapping of artifact path to contract validation error |
 | `session_id`, `turn`, `duration`, `exit_code`, `error`, `files`, `dir` | the rest of the trace |
 
 Each turn writes `prompt.txt`, `stdout.txt`, `stderr.txt`, `answer.md`,
@@ -138,12 +163,28 @@ sandbox:
   env_allowlist: [GH_TOKEN]          # host variables forwarded into the sandbox
   uploads: [{source: data, target: /sandbox/data}]
   files: {/opt/agent/share/opencode/auth.json: ~/.local/share/opencode/auth.json}
+  setup_commands: ["make build"]     # run once, before the first agent turn
+  workspace_excludes: [.git, __pycache__, "*.pyc"]
   cpu: "2"
   memory: 4Gi
   keep: false                        # leave the sandbox running for debugging
 ```
 
 `sandbox: local` is shorthand for `{backend: local}`.
+
+`setup_commands` are shell strings run in order with `/bin/sh -c`, inside the
+workspace copy after uploads and private files are ready. They receive the
+agent's environment and run once per session, before the artifact snapshot.
+Each command has `startup_timeout` seconds (default 300). Output is saved in
+`setup-N.stdout.txt` and `setup-N.stderr.txt` at the run root. A failed or timed
+out setup is a `sandbox_error`; no agent turn runs and partial setup is not
+automatically retried within that session.
+
+`workspace_excludes` uses the same glob rules as `artifact_excludes` when
+copying the initial workspace, on both backends. OpenShell uploads a filtered
+staging copy without changing host-to-sandbox path mappings. Other explicitly
+uploaded programs are not filtered. Exclusions default to empty; add
+`artifact_excludes` separately to omit caches created during execution.
 
 **OpenShell** (the default) creates one sandbox per session. It uploads the
 workspace to `/sandbox/<name>`, every stdio MCP's program to `/sandbox/mcp`,
@@ -160,7 +201,8 @@ sandbox is deleted unless `keep` is set. OpenShell failures are reported as
 with the full host environment. The copy sits in a neutral temporary directory
 while the agent runs — harnesses tell the model their working directory, and a
 run directory's path names the job and item — and is moved to
-`<run_dir>/workspace` afterwards. `uploads`, `files`,
+`<run_dir>/workspace` afterwards. Setup commands and workspace exclusions also
+apply locally. `uploads`, `files`,
 and the other OpenShell settings do not apply. Use it only for agents and MCPs
 you trust.
 

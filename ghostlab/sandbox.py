@@ -22,9 +22,12 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
+
+from ._util import is_excluded, path_patterns
 
 SANDBOX_ROOT = "/sandbox"
 MCP_ROOT = "/sandbox/mcp"
@@ -62,6 +65,8 @@ class Sandbox:
     keep: bool = False
     bin: str = ""
     startup_timeout: int = 300
+    setup_commands: tuple[str, ...] = ()
+    workspace_excludes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.backend not in ("openshell", "local"):
@@ -69,6 +74,14 @@ class Sandbox:
         for _, target in self.uploads:
             if not (target == SANDBOX_ROOT or target.startswith(SANDBOX_ROOT + "/")):
                 raise ValueError(f"upload targets must be under {SANDBOX_ROOT}: {target!r}")
+        commands = [self.setup_commands] if isinstance(self.setup_commands, str) else self.setup_commands
+        if not isinstance(commands, (list, tuple)) or any(
+            not isinstance(command, str) or not command.strip() for command in commands
+        ):
+            raise ValueError("setup_commands must be a command string or a list of non-empty strings")
+        object.__setattr__(self, "setup_commands", tuple(commands))
+        object.__setattr__(self, "workspace_excludes",
+                           path_patterns(self.workspace_excludes, "workspace_excludes"))
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | str, base: Path) -> "Sandbox":
@@ -108,6 +121,8 @@ class Sandbox:
             "uploads": [{"source": str(s), "target": t} for s, t in self.uploads],
             "files": {remote: str(local) for remote, local in self.files.items()},
             "cpu": self.cpu, "memory": self.memory, "keep": self.keep,
+            **({"setup_commands": list(self.setup_commands)} if self.setup_commands else {}),
+            **({"workspace_excludes": list(self.workspace_excludes)} if self.workspace_excludes else {}),
         }
 
 
@@ -126,7 +141,7 @@ class Box(Protocol):
     def inside(self, host_path: Any) -> str: ...
     def run(self, argv: Sequence[str], *, stdin: str | None, env: Mapping[str, str],
             timeout: int) -> Completed: ...
-    def fetch(self, path: str, dest: Path) -> None: ...
+    def fetch(self, path: str, dest: Path, *, excludes: Sequence[str] = ()) -> None: ...
     def mark(self) -> None: ...
     def changed(self) -> list[str]: ...
     def close(self) -> None: ...
@@ -149,6 +164,15 @@ def _subprocess(argv: Sequence[str], *, stdin: str | None, env: Mapping[str, str
     except FileNotFoundError as exc:
         return Completed(127, "", f"harness binary not found: {exc.filename or exc}")
     return Completed(done.returncode, done.stdout, done.stderr)
+
+
+def _copy_ignore(root: Path, patterns: Sequence[str], prefix: str = ""):
+    def ignore(folder: str, names: list[str]) -> list[str]:
+        relative = Path(folder).relative_to(root)
+        return [name for name in names
+                if is_excluded((Path(prefix) / relative / name).as_posix(), patterns)]
+
+    return ignore
 
 
 class LocalBox:
@@ -176,7 +200,8 @@ class LocalBox:
         if self.source is None:
             self.path.mkdir()
         else:
-            shutil.copytree(self.source, self.path, symlinks=True)
+            shutil.copytree(self.source, self.path, symlinks=True,
+                            ignore=_copy_ignore(self.source, self.sandbox.workspace_excludes))
         self.workdir = str(self.path)
 
     def inside(self, host_path: Any) -> str:
@@ -187,13 +212,14 @@ class LocalBox:
         merged = {**os.environ, **env}
         return _subprocess(argv, stdin=stdin, env=merged, cwd=self.workdir, timeout=timeout)
 
-    def fetch(self, path: str, dest: Path) -> None:
+    def fetch(self, path: str, dest: Path, *, excludes: Sequence[str] = ()) -> None:
         source = Path(self.workdir) / path
         if not source.exists() and not source.is_symlink():
             raise SandboxError(PATH_MISSING, f"no such file in workspace: {path}")
         dest.parent.mkdir(parents=True, exist_ok=True)
         if source.is_dir():
-            shutil.copytree(source, dest, symlinks=True, dirs_exist_ok=True)
+            shutil.copytree(source, dest, symlinks=True, dirs_exist_ok=True,
+                            ignore=_copy_ignore(source, excludes, path.strip("/")))
         else:
             shutil.copy2(source, dest)
 
@@ -329,6 +355,7 @@ class OpenShellBox:
         self.run_dir = run_dir
         self.name = f"{re.sub(r'[^a-z0-9-]+', '-', name.lower()).strip('-') or 'ghostlab'}-{uuid.uuid4().hex[:8]}"
         self.created = False
+        self.source = workspace.resolve() if workspace is not None else None
         uploads: list[tuple[Path, str]] = list(sandbox.uploads)
         self.workdir = SANDBOX_ROOT
         if workspace is not None:
@@ -402,21 +429,27 @@ class OpenShellBox:
             if not Path(self.policy).is_file():
                 raise SandboxError("sandbox_policy_missing", str(self.policy))
             argv += ["--policy", str(self.policy)]
-        for source, target in self.uploads:
-            if not source.exists():
-                raise SandboxError("sandbox_upload_missing", str(source))
-            argv += ["--upload", f"{source}:{target}"]
-        if self.uploads:
-            # OpenShell applies .gitignore to uploads by default, which drops
-            # exactly what a server needs at runtime (node_modules, .venv).
-            argv.append("--no-git-ignore")
-        argv += ["--", "/bin/true"]
-        try:
-            self._call(argv, timeout=self.sandbox.startup_timeout)
-        except SandboxError:
-            # Creation can fail after the gateway allocated the sandbox.
-            self._call([self.binary, "sandbox", "delete", self.name], timeout=60, check=False)
-            raise
+        with ExitStack() as stack:
+            for source, target in self.uploads:
+                if not source.exists():
+                    raise SandboxError("sandbox_upload_missing", str(source))
+                upload = source
+                if source.resolve() == self.source and self.sandbox.workspace_excludes:
+                    staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ghostlab-upload-")))
+                    upload = staging / source.name
+                    shutil.copytree(source, upload, symlinks=True,
+                                    ignore=_copy_ignore(source, self.sandbox.workspace_excludes))
+                argv += ["--upload", f"{upload}:{target}"]
+            if self.uploads:
+                # Runtime dependencies may be gitignored; exclusions are explicit instead.
+                argv.append("--no-git-ignore")
+            argv += ["--", "/bin/true"]
+            try:
+                self._call(argv, timeout=self.sandbox.startup_timeout)
+            except SandboxError:
+                # Creation can fail after the gateway allocated the sandbox.
+                self._call([self.binary, "sandbox", "delete", self.name], timeout=60, check=False)
+                raise
         self.created = True
         try:
             for remote, local in self.sandbox.files.items():
@@ -453,9 +486,32 @@ class OpenShellBox:
         self.start()
         return self._exec(argv, stdin=stdin, env=env, timeout=timeout)
 
-    def fetch(self, path: str, dest: Path) -> None:
+    def fetch(self, path: str, dest: Path, *, excludes: Sequence[str] = ()) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
         remote = path if path.startswith("/") else f"{self.workdir}/{path}"
+        if excludes:
+            listing = self._exec([
+                "/bin/sh", "-c",
+                'if [ -d "$1" ] && [ ! -L "$1" ]; then '
+                'cd "$1" && find . -type d -print0 && printf "\\0" && '
+                'find . \\( -type f -o -type l \\) -print0; else exit 42; fi',
+                "sh", remote,
+            ], stdin=None, env={}, timeout=120)
+            if listing.exit_code == 0:
+                dest.mkdir(parents=True, exist_ok=True)
+                directories, _, files = listing.stdout.partition("\0\0")
+                for folder in directories.split("\0"):
+                    if folder and not is_excluded((Path(path.strip("/")) / folder).as_posix(), excludes):
+                        (dest / folder).mkdir(parents=True, exist_ok=True)
+                for file in files.split("\0"):
+                    if not file:
+                        continue
+                    relative = Path(file)
+                    if not is_excluded((Path(path.strip("/")) / relative).as_posix(), excludes):
+                        self.fetch(f"{remote}/{relative.as_posix()}", dest / relative)
+                return
+            if listing.exit_code != 42:
+                raise SandboxError("sandbox_download_failed", listing.stderr or "could not list artifact")
         done = self._call([self.binary, "sandbox", "download", self.name, remote, str(dest)],
                           check=False)
         if done.exit_code != 0:

@@ -32,6 +32,7 @@ mcps:
   docs: {command: node, args: [docs-mcp.js]}
 workspace: repo            # the agent works on a private copy
 artifacts: [REVIEW.md]     # extracted after the run (default: none); `all` = every file it wrote
+web_search: false         # optional portable control; omit to keep harness defaults
 sandbox: {backend: openshell, providers: [anthropic]}
 ```
 
@@ -50,6 +51,11 @@ with agent.session() as chat:          # multi-turn: the harness session resumes
     chat.send("Find the bug")
     chat.send("Now fix it")
 ```
+
+For prepared workspaces and validated outputs, add optional
+`sandbox.setup_commands`, `sandbox.workspace_excludes`, `artifact_excludes`,
+and `output_schema` (artifact path to JSON Schema file). See the
+[agent reference](docs/agents.md) for configuration and failure semantics.
 
 ## Compose a pipeline
 
