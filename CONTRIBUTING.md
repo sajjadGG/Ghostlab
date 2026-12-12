@@ -6,9 +6,9 @@ coding agents. For a machine-readable map of the project, see
 
 ## Project shape
 
-- Package and CLI: `ghostlab`. Its only runtime dependency is PyYAML.
+- Package and CLI: `ghostlab`. Runtime dependencies are PyYAML and jsonschema.
 - Layers, bottom up: `sandbox` (local / OpenShell boxes) → `harnesses` +
-  `parsers` (one class per agent CLI) → `session` (a run, single or
+  `parsers` (harness invocations and event parsing) → `session` (a run, single or
   multi-turn) → `pipeline` (stages, checkpoints, resume) → `cli`.
 - Ghostlab is infrastructure. Job-specific logic belongs in pipelines under
   `examples/`, not in the package.
