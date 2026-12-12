@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import os
 import time
+import uuid
+import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
@@ -23,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 from ._util import extract_json, is_excluded, read_json, utc_now, write_json, write_text
 from .harnesses import HARNESSES, Invocation
 from .sandbox import ALL_ARTIFACTS, PATH_MISSING, Box, Completed, LocalBox, OpenShellBox, SandboxError
+from .traces import TOKEN_TRACE_ARTIFACT, TOKEN_TRACE_ENV, TokenTrace
 
 if TYPE_CHECKING:
     from .agent import Agent
@@ -67,6 +70,12 @@ class Result:
     missing_artifacts: list[str] = field(default_factory=list)
     started_at: str = ""
     output_errors: dict[str, str] = field(default_factory=dict)
+    token_trace: str | None = None
+    failure_kind: str = ""
+    failure_phase: str = ""
+    oom_killed: bool | None = None
+    signal: int | None = None
+    resource_error: str = ""
 
     @property
     def ok(self) -> bool:
@@ -82,10 +91,16 @@ class Result:
         """The JSON value in the answer (tolerates prose and code fences)."""
         return extract_json(self.answer)
 
+    def load_token_trace(self) -> TokenTrace | None:
+        return TokenTrace.load(self.dir / self.token_trace) if self.token_trace else None
+
     def to_dict(self) -> dict[str, Any]:
         data = {**asdict(self), "dir": str(self.dir)}
         if not self.output_errors:
             data.pop("output_errors")
+        for name in ("token_trace", "failure_kind", "failure_phase", "oom_killed", "signal", "resource_error"):
+            if data[name] is None or data[name] == "":
+                data.pop(name)
         return data
 
     @classmethod
@@ -97,6 +112,10 @@ class Result:
 def _status(done: Completed, errors: Sequence[str]) -> str:
     if done.timed_out:
         return "timed_out"
+    if done.failure_kind.startswith("sandbox_"):
+        return "sandbox_error"
+    if done.failure_kind in ("oom_killed", "cpu_limit", "signal"):
+        return "agent_error"
     if done.exit_code == 127 and "not found" in done.stderr:
         return "harness_error"
     if done.exit_code == 0 and not errors:
@@ -110,6 +129,10 @@ def _error(status: str, done: Completed, errors: Sequence[str]) -> str:
         return ""
     if status == "timed_out":
         return "the harness did not finish before the timeout"
+    if done.failure_kind == "oom_killed":
+        return "the sandbox OOM-kill counter increased during the failed execution"
+    if done.failure_kind == "cpu_limit":
+        return "the harness received SIGXCPU (CPU time limit)"
     if errors:
         return "; ".join(errors)[:500]
     lines = [line for line in done.stderr.strip().splitlines() if line.strip()]
@@ -129,7 +152,14 @@ class Session:
         self._base: Invocation | None = None
         self._prepared = False
         self._setup_error: SandboxError | None = None
-        self.box: Box = self._make_box()
+        self._token_source = ""
+        self._box: Box | None = None
+
+    @property
+    def box(self) -> Box:
+        if self._box is None:
+            self._box = self._make_box()
+        return self._box
 
     def _make_box(self) -> Box:
         agent = self.agent
@@ -149,10 +179,12 @@ class Session:
         self.close()
 
     def close(self) -> None:
+        if self._box is None:
+            return
         try:
-            self.box.close()
-        except SandboxError:
-            pass  # teardown must never mask the turn's own outcome
+            self._box.close()
+        except (SandboxError, OSError) as exc:
+            warnings.warn(f"could not close sandbox: {exc}", RuntimeWarning, stacklevel=2)
 
     def _prepare(self) -> None:
         if self._setup_error is not None:
@@ -171,7 +203,8 @@ class Session:
                     kind = "sandbox_setup_timeout" if done.timed_out else "sandbox_setup_command_failed"
                     detail = (done.stderr or done.stdout).strip()[-500:]
                     raise SandboxError(
-                        kind, f"setup command {index} exited with code {done.exit_code}: {detail}"
+                        kind, f"setup command {index} exited with code {done.exit_code}: {detail}",
+                        phase="setup", oom_killed=done.oom_killed, signal=done.signal,
                     )
         except SandboxError as exc:
             self._setup_error = exc
@@ -193,6 +226,7 @@ class Session:
         )
         clock = time.monotonic()
         done = Completed(125, "", "")
+        phase = "setup"
         try:
             self._prepare()
             if ALL_ARTIFACTS in self.agent.artifacts:
@@ -206,25 +240,41 @@ class Session:
                           if self.session_id else self._base)
             env = {**invocation.env,
                    **{k: os.path.expandvars(v) for k, v in self.agent.env.items()}}
+            if self.agent.token_trace:
+                self._token_source = f".ghostlab-token-trace-{uuid.uuid4().hex}.json"
+                env[TOKEN_TRACE_ENV] = f"{self.box.workdir}/{self._token_source}"
             argv = invocation.argv if invocation.stdin else [*invocation.argv, text]
+            phase = "exec"
             done = self.box.run(argv, stdin=text if invocation.stdin else None, env=env,
                                 timeout=self.agent.timeout)
             parsed = self.harness.parse(invocation, done.stdout, self.agent)
             self.session_id = self.session_id or parsed.session_id
             result.status = _status(done, parsed.errors)
             result.error = _error(result.status, done, parsed.errors)
+            if not result.ok:
+                result.failure_kind = done.failure_kind or result.status
+                result.failure_phase = phase
+                result.oom_killed, result.signal = done.oom_killed, done.signal
+                result.resource_error = done.resource_error
             result.answer = parsed.message
             result.tool_calls, result.builtin_calls = parsed.tool_calls, parsed.builtin_calls
+            phase = "fetch"
             for path in collect:
                 try:
                     self.box.fetch(path, turn_dir / "files" / path)
                     result.files.append(path)
                 except SandboxError as exc:
-                    result.error = (result.error + f"; could not collect {path}: {exc.detail}")[:500]
+                    if exc.kind == PATH_MISSING:
+                        result.error = (result.error + f"; could not collect {path}: {exc.detail}")[:500]
+                    else:
+                        self._sandbox_failure(result, exc, phase)
             self._extract(result, turn_dir / "artifacts")
             self._validate_output(result)
+            self._capture_token_trace(result)
         except SandboxError as exc:
-            result.status, result.error = "sandbox_error", str(exc)[:500]
+            self._sandbox_failure(result, exc, phase)
+        except OSError as exc:
+            self._sandbox_failure(result, SandboxError("sandbox_io_failed", str(exc)), phase)
         result.session_id = self.session_id
         result.exit_code = done.exit_code
         result.duration = round(time.monotonic() - clock, 2)
@@ -233,6 +283,14 @@ class Session:
         write_text(turn_dir / "answer.md", result.answer + ("\n" if result.answer else ""))
         write_json(turn_dir / "result.json", result.to_dict())
         return result
+
+    @staticmethod
+    def _sandbox_failure(result: Result, exc: SandboxError, phase: str) -> None:
+        if not result.failure_kind:
+            result.status = "sandbox_error"
+            result.failure_kind, result.failure_phase = exc.kind, exc.phase or phase
+            result.oom_killed, result.signal = exc.oom_killed, exc.signal
+        result.error = (result.error + "; " + str(exc)).lstrip("; ")[:500]
 
     def _extract(self, result: Result, dest: Path) -> None:
         """Copy the agent's ``artifacts`` out of the box into ``dest``.
@@ -250,9 +308,10 @@ class Session:
             try:
                 wanted += self.box.changed()
             except SandboxError as exc:
-                result.error = (result.error + f"; could not list written files: {exc.detail}"
-                                ).lstrip("; ")[:500]
+                self._sandbox_failure(result, exc, "fetch")
         for path in dict.fromkeys(wanted):
+            if self.agent.token_trace and path in (self._token_source, TOKEN_TRACE_ARTIFACT):
+                continue
             if is_excluded(path, self.agent.artifact_excludes):
                 continue
             name = path.strip("/") or "root"
@@ -261,8 +320,7 @@ class Session:
                 result.artifacts.append(name)
             except SandboxError as exc:
                 if exc.kind != PATH_MISSING:
-                    result.error = (result.error + f"; could not extract {path}: {exc.detail}"
-                                    ).lstrip("; ")[:500]
+                    self._sandbox_failure(result, exc, "fetch")
                 result.missing_artifacts.append(path)
 
     def _validate_output(self, result: Result) -> None:
@@ -283,5 +341,30 @@ class Session:
         if result.output_errors:
             if result.ok:
                 result.status = "output_contract_failed"
+                result.failure_kind, result.failure_phase = "output_contract_failed", "fetch"
             detail = "; ".join(f"{name}: {error}" for name, error in result.output_errors.items())
             result.error = (result.error + "; " + detail).lstrip("; ")[:500]
+
+    def _capture_token_trace(self, result: Result) -> None:
+        if not self.agent.token_trace:
+            return
+        raw = result.dir / "token-trace.raw.json"
+        try:
+            self.box.fetch(self._token_source, raw)
+        except SandboxError as exc:
+            if exc.kind != PATH_MISSING:
+                self._sandbox_failure(result, exc, "fetch")
+            return
+        try:
+            trace = TokenTrace.load(raw)
+        except (ValueError, UnicodeError) as exc:
+            if result.ok:
+                result.status = "harness_error"
+                result.failure_kind, result.failure_phase = "invalid_token_trace", "fetch"
+            result.error = (result.error + f"; invalid token trace: {exc}").lstrip("; ")[:500]
+            return
+        write_json(result.dir / "artifacts" / TOKEN_TRACE_ARTIFACT, trace.to_dict())
+        raw.unlink()
+        result.token_trace = f"artifacts/{TOKEN_TRACE_ARTIFACT}"
+        if TOKEN_TRACE_ARTIFACT not in result.artifacts:
+            result.artifacts.append(TOKEN_TRACE_ARTIFACT)

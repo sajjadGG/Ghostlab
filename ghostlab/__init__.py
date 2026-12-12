@@ -18,10 +18,11 @@ from .agent import MCP, Agent, ConfigError
 from .pipeline import Context, Pipeline, RunReport, Stage, stage
 from .sandbox import Sandbox, SandboxError
 from .session import AgentError, Result, Session
+from .traces import TokenTrace
 
 __version__ = "0.5.0"
 
 __all__ = [
     "MCP", "Agent", "AgentError", "ConfigError", "Context", "Pipeline", "Result",
-    "RunReport", "Sandbox", "SandboxError", "Session", "Stage", "stage", "__version__",
+    "RunReport", "Sandbox", "SandboxError", "Session", "Stage", "TokenTrace", "stage", "__version__",
 ]

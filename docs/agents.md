@@ -104,10 +104,77 @@ fail a turn. Required contract outputs cannot also be excluded.
 | `tool_calls` / `builtin_calls` | MCP calls and built-in tool calls: server, tool, status, arguments, result, error |
 | `artifacts` / `missing_artifacts` | paths extracted into `artifacts/`, and requested paths that did not exist |
 | `output_errors` | optional mapping of artifact path to contract validation error |
+| `token_trace` / `load_token_trace()` | optional turn-relative trace path and its validated `TokenTrace` |
+| `failure_kind` / `failure_phase` | optional structured failure cause and `setup`, `exec`, or `fetch` phase |
+| `oom_killed` / `signal` / `resource_error` | optional resource evidence, termination signal, or reason evidence was unavailable |
 | `session_id`, `turn`, `duration`, `exit_code`, `error`, `files`, `dir` | the rest of the trace |
 
 Each turn writes `prompt.txt`, `stdout.txt`, `stderr.txt`, `answer.md`,
 `result.json`, `files/`, and `artifacts/` under `<run_dir>/turn-N/`.
+
+### Token-level traces
+
+Set `token_trace: true` to capture an exact trace from a capable producer.
+Ghostlab supplies `GHOSTLAB_TOKEN_TRACE_PATH`, a fresh absolute JSON output path
+for each turn. A `command` wrapper can write to it using its backend's original
+token IDs and generation log probabilities:
+
+```json
+{
+  "token_ids": [10, 20, 30],
+  "logprobs": [0.0, -0.2, -0.05],
+  "assistant_mask": [false, true, true]
+}
+```
+
+The arrays must have equal lengths. Token IDs are unsigned 32-bit integers,
+log probabilities are finite non-positive numbers, and masks are booleans.
+The producer must supply the actual sampled IDs/probabilities and mark only
+model-generated tokens `true`; prompt and tool/environment observations are
+`false` with ignored log-probability entries (conventionally `0.0`). Ghostlab
+never retokenizes answers or invents missing generation probabilities.
+
+A valid trace is saved as `artifacts/token-trace.json`, added to `artifacts`,
+and referenced by `result.token_trace`. Use `result.load_token_trace()` or
+`TokenTrace.load(path)` to read it. The artifact name is reserved while capture
+is enabled. A missing trace is optional and omitted, not reused from an earlier
+turn. A malformed trace fails an otherwise successful turn with `harness_error`
+and `failure_kind: invalid_token_trace`; its raw file is retained for diagnosis.
+Harnesses without token data leave no trace field.
+
+This shape matches Sama's `TokenTrace`. Its existing Ghostlab adapter can use
+`token_trace_artifact: "token-trace.json"` to consume the standard artifact;
+enable capture in the Ghostlab agent config as well.
+
+### Failure details
+
+Existing execution statuses remain intact; additional fields let consumers
+choose their own retry, exclusion, or reward policy:
+
+- `setup`: sandbox creation, policy, upload, workspace copy, or setup-command
+  failure. For example, `sandbox_gateway_unavailable` or
+  `sandbox_setup_command_failed`.
+- `exec`: a harness failure, timeout, resource termination, or loss of the
+  OpenShell execution channel. `oom_killed` means the sandbox's cgroup OOM-kill
+  counter increased during a failed execution. `cpu_limit` means SIGXCPU.
+  OpenShell CPU quotas normally throttle rather than send SIGXCPU.
+- `fetch`: failure to list/download outputs, an invalid token trace, or an
+  output-contract violation. Ordinary missing optional artifacts remain nonfatal.
+
+Exit code 137 / SIGKILL alone is **not** proof of OOM. Such a termination has
+`failure_kind: signal`; `oom_killed` is `false` only when unchanged counters
+were observed, and omitted (Python `None`) when unknown. `resource_error`
+explains unavailable/reset counters. Local execution reports signals but does
+not attribute host-wide OOM events to one agent. OpenShell uses a per-execution
+completion marker to distinguish remote program exits from runtime/transport
+failures (`sandbox_exec_failed`). If the entire sandbox disappears and counters
+cannot be read, the cause remains unknown rather than guessing OOM.
+
+Fetch/cleanup failures never overwrite an earlier agent failure: fetch details
+are appended to its error, and cleanup errors produce a warning. An OOM during
+setup is still a setup failure, not evidence that the model exhausted resources.
+On POSIX hosts a turn timeout also terminates the invocation's process group,
+including child tool commands.
 
 ## Harnesses
 

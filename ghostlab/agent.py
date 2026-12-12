@@ -141,6 +141,7 @@ class Agent:
     web_search: bool | Mapping[str, str] | None = None
     artifact_excludes: tuple[str, ...] = ()
     output_schema: Mapping[str, Path] = field(default_factory=dict)
+    token_trace: bool = False
 
     def __post_init__(self) -> None:
         # Accept plain values from Python callers; config files go through from_dict.
@@ -185,6 +186,13 @@ class Agent:
                 raise ConfigError(f"invalid output_schema for {name!r}: {exc}") from exc
             schemas[name] = path
         object.__setattr__(self, "output_schema", schemas)
+        if type(self.token_trace) is not bool:
+            raise ConfigError("token_trace must be true or false")
+        if self.token_trace:
+            from .traces import TOKEN_TRACE_ARTIFACT
+
+            if TOKEN_TRACE_ARTIFACT in (*self.artifacts, *self.output_schema):
+                raise ConfigError(f"{TOKEN_TRACE_ARTIFACT} is reserved when token_trace is enabled")
         if self.web_search is not None:
             if type(self.web_search) is not bool and not (
                 isinstance(self.web_search, Mapping)
@@ -282,6 +290,7 @@ class Agent:
             **({"artifact_excludes": list(self.artifact_excludes)} if self.artifact_excludes else {}),
             **({"output_schema": {name: str(path) for name, path in self.output_schema.items()}}
                if self.output_schema else {}),
+            **({"token_trace": True} if self.token_trace else {}),
         }
 
     # -- running ----------------------------------------------------------- #

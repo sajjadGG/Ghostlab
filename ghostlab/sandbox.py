@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import uuid
@@ -41,11 +42,15 @@ TURN_MARKER = f"{SANDBOX_ROOT}/.ghostlab-turn"
 
 
 class SandboxError(RuntimeError):
-    """A classified sandbox lifecycle failure (never the agent's fault)."""
+    """A classified sandbox failure; the phase determines its context."""
 
-    def __init__(self, kind: str, detail: str) -> None:
+    def __init__(self, kind: str, detail: str, *, phase: str = "",
+                 oom_killed: bool | None = None, signal: int | None = None) -> None:
         self.kind = kind
         self.detail = detail
+        self.phase = phase
+        self.oom_killed = oom_killed
+        self.signal = signal
         super().__init__(f"{kind}: {detail}")
 
 
@@ -132,6 +137,10 @@ class Completed:
     stdout: str
     stderr: str
     timed_out: bool = False
+    failure_kind: str = ""
+    oom_killed: bool | None = None
+    signal: int | None = None
+    resource_error: str = ""
 
 
 class Box(Protocol):
@@ -147,23 +156,38 @@ class Box(Protocol):
     def close(self) -> None: ...
 
 
-def _text(value: Any) -> str:
-    return value.decode(errors="replace") if isinstance(value, bytes) else (value or "")
-
-
 def _subprocess(argv: Sequence[str], *, stdin: str | None, env: Mapping[str, str] | None,
                 cwd: str | None, timeout: int) -> Completed:
     try:
-        done = subprocess.run(
-            list(argv), input=stdin, text=True, capture_output=True, env=env,
-            cwd=cwd, timeout=timeout, check=False,
-            **({} if stdin is not None else {"stdin": subprocess.DEVNULL}),
-        )
-    except subprocess.TimeoutExpired as exc:
-        return Completed(124, _text(exc.stdout), _text(exc.stderr), timed_out=True)
+        with subprocess.Popen(
+            list(argv), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+            cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            start_new_session=os.name == "posix",
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(stdin, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                try:
+                    if os.name == "posix":
+                        os.killpg(process.pid, signal.SIGKILL)
+                    else:
+                        process.kill()
+                except ProcessLookupError:
+                    pass  # the process exited between the timeout and the kill
+                stdout, stderr = process.communicate()
+                return Completed(124, stdout, stderr, timed_out=True)
     except FileNotFoundError as exc:
         return Completed(127, "", f"harness binary not found: {exc.filename or exc}")
-    return Completed(done.returncode, done.stdout, done.stderr)
+    return Completed(process.returncode, stdout, stderr)
+
+
+def _signal_failure(done: Completed, *, remote: bool = False) -> None:
+    number = -done.exit_code if done.exit_code < 0 else (
+        done.exit_code - 128 if remote and done.exit_code > 128 else 0
+    )
+    if number in signal.valid_signals():
+        done.signal = number
+        done.failure_kind = "cpu_limit" if number == getattr(signal, "SIGXCPU", None) else "signal"
 
 
 def _copy_ignore(root: Path, patterns: Sequence[str], prefix: str = ""):
@@ -194,6 +218,8 @@ class LocalBox:
 
     def start(self) -> None:
         if self.path is not None:
+            if not self.workdir:
+                raise SandboxError("sandbox_setup_failed", "workspace copy did not finish; start a new session")
             return
         self.path = Path(tempfile.mkdtemp(prefix="ghostlab-")) / (
             self.source.name if self.source else "workspace")
@@ -210,7 +236,10 @@ class LocalBox:
     def run(self, argv: Sequence[str], *, stdin: str | None, env: Mapping[str, str],
             timeout: int) -> Completed:
         merged = {**os.environ, **env}
-        return _subprocess(argv, stdin=stdin, env=merged, cwd=self.workdir, timeout=timeout)
+        done = _subprocess(argv, stdin=stdin, env=merged, cwd=self.workdir, timeout=timeout)
+        if not done.timed_out:
+            _signal_failure(done)
+        return done
 
     def fetch(self, path: str, dest: Path, *, excludes: Sequence[str] = ()) -> None:
         source = Path(self.workdir) / path
@@ -313,7 +342,7 @@ def render_egress_policy(hosts: Sequence[str], binaries: Sequence[str]) -> str:
         "version: 1\n\n"
         "filesystem_policy:\n"
         "  include_workdir: true\n"
-        "  read_only: [/usr, /lib, /proc, /dev/urandom, /app, /etc, /var/log]\n"
+        "  read_only: [/usr, /lib, /proc, /sys/fs/cgroup, /dev/urandom, /app, /etc, /var/log]\n"
         "  read_write: [/sandbox, /tmp, /dev/null, /opt/agent]\n\n"
         "landlock:\n"
         "  compatibility: best_effort\n\n"
@@ -484,7 +513,45 @@ class OpenShellBox:
     def run(self, argv: Sequence[str], *, stdin: str | None, env: Mapping[str, str],
             timeout: int) -> Completed:
         self.start()
-        return self._exec(argv, stdin=stdin, env=env, timeout=timeout)
+        before, probe_error = self._oom_count()
+        marker = f"ghostlab-exit-{uuid.uuid4().hex}"
+        wrapper = '"$@"; code=$?; printf "\\n' + marker + ':%s\\n" "$code" >&2; exit "$code"'
+        done = self._exec(["/bin/sh", "-c", wrapper, "ghostlab", *argv],
+                          stdin=stdin, env=env, timeout=timeout)
+        match = re.search(rf"\n{marker}:(\d+)\n?$", done.stderr)
+        if match:
+            done.stderr = done.stderr[:match.start()]
+            done.exit_code = int(match.group(1))
+            _signal_failure(done, remote=True)
+        elif done.exit_code == 124:
+            done.timed_out = True
+        elif not done.timed_out:
+            done.failure_kind = "sandbox_exec_failed"
+            if not done.stderr.strip():
+                done.stderr = "OpenShell exec ended without a remote completion marker"
+        if done.exit_code != 0 and not done.timed_out:
+            if before is not None:
+                after, probe_error = self._oom_count()
+                if after is not None and after >= before:
+                    done.oom_killed = after > before
+                elif after is not None:
+                    probe_error = "OOM counter reset during execution"
+            done.resource_error = probe_error
+            if done.oom_killed:
+                done.failure_kind = "oom_killed"
+        return done
+
+    def _oom_count(self) -> tuple[int | None, str]:
+        probe = self._exec([
+            "/bin/sh", "-c",
+            'for file in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory/memory.oom_control; do '
+            'if [ -r "$file" ]; then cat "$file"; exit; fi; done; '
+            "echo 'OOM counters unavailable' >&2; exit 1",
+        ], stdin=None, env={}, timeout=10)
+        match = re.search(r"^oom_kill\s+(\d+)$", probe.stdout, re.MULTILINE)
+        if probe.exit_code == 0 and match:
+            return int(match.group(1)), ""
+        return None, (probe.stderr.strip() or "OOM counter unavailable")[:300]
 
     def fetch(self, path: str, dest: Path, *, excludes: Sequence[str] = ()) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)

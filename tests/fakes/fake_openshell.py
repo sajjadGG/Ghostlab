@@ -57,15 +57,32 @@ elif verb == ["sandbox", "exec"]:
     for index, part in enumerate(args):
         if part == "--env":
             key, _, value = args[index + 1].partition("=")
-            env[key] = value
+            env[key] = inside(name, value)
     workdir = Path(inside(name, option("--workdir")))
     workdir.mkdir(parents=True, exist_ok=True)
     inner = [inside(name, part) for part in args[args.index("--") + 1:]]
+    if any("/sys/fs/cgroup/memory.events" in part for part in inner):
+        counters = os.environ.get("FAKE_OPENSHELL_OOM_KILLS")
+        if counters is None:
+            print("OOM counters unavailable", file=sys.stderr)
+            sys.exit(1)
+        counter = box(name) / "oom-probes"
+        index = int(counter.read_text()) if counter.exists() else 0
+        counter.write_text(str(index + 1))
+        values = counters.split(",")
+        print(f"oom_kill {values[min(index, len(values) - 1)]}")
+        sys.exit(0)
+    if os.environ.get("FAKE_OPENSHELL_FAIL_EXEC") and any("ghostlab-exit-" in part for part in inner):
+        print("gateway unavailable during exec", file=sys.stderr)
+        sys.exit(int(os.environ["FAKE_OPENSHELL_FAIL_EXEC"]))
     done = subprocess.run(inner, stdin=sys.stdin, cwd=workdir, env=env, check=False)
     sys.exit(done.returncode)
 elif verb == ["sandbox", "upload"]:
     copy(args[3], inside(args[2], args[4]))
 elif verb == ["sandbox", "download"]:
+    if os.environ.get("FAKE_OPENSHELL_FAIL_DOWNLOAD"):
+        print("download transport failed", file=sys.stderr)
+        sys.exit(1)
     source = Path(inside(args[2], args[3]))
     if not source.exists():
         print(f"no such file: {args[3]}", file=sys.stderr)

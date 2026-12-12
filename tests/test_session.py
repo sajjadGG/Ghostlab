@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+import signal
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from ghostlab import Agent, AgentError, Result, Sandbox
+from ghostlab import Agent, AgentError, Result, Sandbox, TokenTrace
 from conftest import FAKE_AGENT
 
 
@@ -89,6 +91,7 @@ def test_openshell_failures_are_sandbox_errors(openshell, local_agent: Agent, tm
     result = local_agent.with_(sandbox=Sandbox(bin=openshell.bin)).run("hi", tmp_path / "run")
     assert result.status == "sandbox_error"
     assert "sandbox_gateway_unavailable" in result.error
+    assert (result.failure_kind, result.failure_phase) == ("sandbox_gateway_unavailable", "setup")
 
 
 def test_openshell_copies_secret_files_outside_the_workspace(openshell, local_agent: Agent,
@@ -283,3 +286,138 @@ def test_contracts_preserve_agent_failure_and_never_fetch_remote_refs(
     result = agent.run("exit:3", tmp_path / "run")
     assert result.status == "agent_error"
     assert "Unresolvable" in result.output_errors["report.json"]
+
+
+@pytest.mark.parametrize("backend", ["local", "openshell"])
+def test_token_traces_are_optional_validated_and_turn_scoped(backend, openshell, tmp_path: Path) -> None:
+    trace = {"token_ids": [10, 20, 30], "logprobs": [0.0, -0.2, -0.05],
+             "assistant_mask": [False, True, True]}
+    code = (
+        "import json,os,sys\nfrom pathlib import Path\n"
+        "if sys.stdin.read() != 'skip':\n"
+        f"    Path(os.environ['GHOSTLAB_TOKEN_TRACE_PATH']).write_text(json.dumps({trace!r}))\n"
+        "print('answer')\n"
+    )
+    agent = Agent(harness="command", token_trace=True, artifacts="all",
+                  options={"command": [sys.executable, "-c", code]},
+                  sandbox=Sandbox(backend=backend, bin=openshell.bin))
+    with agent.session(tmp_path / "run") as chat:
+        first = chat.send("capture")
+        second = chat.send("skip")
+    assert first.ok, first.error
+    assert first.token_trace == "artifacts/token-trace.json"
+    assert first.load_token_trace().to_dict() == trace
+    assert first.artifacts == ["token-trace.json"]
+    assert Result.load(first.dir).load_token_trace() == TokenTrace.from_dict(trace)
+    assert second.ok and second.token_trace is None
+    assert second.load_token_trace() is None and "token_trace" not in second.to_dict()
+    assert second.artifacts == []
+
+
+@pytest.mark.parametrize("trace", [
+    {"token_ids": [1], "logprobs": [], "assistant_mask": [True]},
+    {"token_ids": [True], "logprobs": [-1], "assistant_mask": [True]},
+    {"token_ids": [-1], "logprobs": [-1], "assistant_mask": [True]},
+    {"token_ids": [1], "logprobs": [float("nan")], "assistant_mask": [True]},
+    {"token_ids": [1], "logprobs": [-0.1], "assistant_mask": [1]},
+])
+def test_invalid_token_traces_never_reach_training_artifacts(tmp_path: Path, trace) -> None:
+    payload = json.dumps(trace)
+    code = ("import os\nfrom pathlib import Path\n"
+            f"Path(os.environ['GHOSTLAB_TOKEN_TRACE_PATH']).write_text({payload!r})\n")
+    agent = Agent(harness="command", token_trace=True,
+                  options={"command": [sys.executable, "-c", code]}, sandbox="local")
+    result = agent.run("go", tmp_path / "run")
+    assert result.status == "harness_error"
+    assert (result.failure_kind, result.failure_phase) == ("invalid_token_trace", "fetch")
+    assert result.token_trace is None and not result.artifacts
+    assert (result.dir / "token-trace.raw.json").is_file()
+
+
+@pytest.mark.parametrize("counters, code, kind, oom", [
+    ("0,1", 137, "oom_killed", True),
+    ("7,7", 137, "signal", False),
+    (None, 137, "signal", None),
+    ("0,0", 3, "agent_error", False),
+])
+def test_resource_failures_require_evidence_not_just_exit_137(
+    openshell, local_agent: Agent, tmp_path: Path, monkeypatch, counters, code, kind, oom,
+) -> None:
+    if counters is not None:
+        monkeypatch.setenv("FAKE_OPENSHELL_OOM_KILLS", counters)
+    agent = local_agent.with_(sandbox=Sandbox(bin=openshell.bin))
+    result = agent.run(f"exit:{code}", tmp_path / "run")
+    assert result.status == "agent_error"
+    assert (result.failure_kind, result.failure_phase, result.oom_killed) == (kind, "exec", oom)
+    assert result.exit_code == code and Result.load(result.dir) == result
+    if counters is None:
+        assert result.resource_error == "OOM counters unavailable"
+    assert "ghostlab-exit-" not in (result.dir / "stderr.txt").read_text()
+
+
+@pytest.mark.parametrize("code", ["1", "137"])
+def test_exec_transport_failures_are_not_mislabeled_as_agent_oom(
+    openshell, local_agent: Agent, tmp_path: Path, monkeypatch, code,
+) -> None:
+    monkeypatch.setenv("FAKE_OPENSHELL_FAIL_EXEC", code)
+    result = local_agent.with_(sandbox=Sandbox(bin=openshell.bin)).run("hi", tmp_path / "run")
+    assert result.status == "sandbox_error"
+    assert (result.failure_kind, result.failure_phase) == ("sandbox_exec_failed", "exec")
+    assert result.oom_killed is None and result.signal is None
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGXCPU"), reason="requires POSIX signals")
+def test_cpu_limit_signal_is_distinct_from_memory_or_infrastructure_failure(tmp_path: Path) -> None:
+    code = ("import os,resource,signal; resource.setrlimit(resource.RLIMIT_CORE,(0,0)); "
+            "os.kill(os.getpid(),signal.SIGXCPU)")
+    agent = Agent(harness="command", options={"command": [sys.executable, "-c", code]}, sandbox="local")
+    result = agent.run("go", tmp_path / "run")
+    assert result.status == "agent_error"
+    assert (result.failure_kind, result.failure_phase) == ("cpu_limit", "exec")
+    assert result.signal == signal.SIGXCPU and result.oom_killed is None
+
+
+def test_failed_download_is_a_fetch_failure_not_success(
+    openshell, local_agent: Agent, tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setenv("FAKE_OPENSHELL_FAIL_DOWNLOAD", "1")
+    agent = local_agent.with_(sandbox=Sandbox(bin=openshell.bin), artifacts=["out.txt"])
+    result = agent.run("write:out.txt", tmp_path / "run")
+    assert result.status == "sandbox_error"
+    assert (result.failure_kind, result.failure_phase) == ("sandbox_download_failed", "fetch")
+    assert "download transport failed" in result.error
+
+
+def test_policy_errors_are_persisted_as_setup_failures(tmp_path: Path) -> None:
+    result = Agent(harness="opencode", model="unknown/model").run("hi", tmp_path / "run")
+    assert result.status == "sandbox_error"
+    assert (result.failure_kind, result.failure_phase) == ("sandbox_policy_missing", "setup")
+    assert Result.load(result.dir) == result
+
+
+def test_setup_oom_is_not_attributed_to_the_agent(
+    openshell, local_agent: Agent, tmp_path: Path, monkeypatch,
+) -> None:
+    monkeypatch.setenv("FAKE_OPENSHELL_OOM_KILLS", "0,1")
+    agent = local_agent.with_(sandbox=Sandbox(bin=openshell.bin, setup_commands=["exit 137"]))
+    result = agent.run("hi", tmp_path / "run")
+    assert result.status == "sandbox_error"
+    assert (result.failure_kind, result.failure_phase) == ("sandbox_setup_command_failed", "setup")
+    assert result.oom_killed is True
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX process groups")
+def test_timeout_terminates_command_descendants(tmp_path: Path) -> None:
+    code = (
+        "import subprocess,sys,time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        "print(child.pid, flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    agent = Agent(harness="command", timeout=1, sandbox="local",
+                  options={"command": [sys.executable, "-c", code]})
+    result = agent.run("go", tmp_path / "run")
+    assert result.status == "timed_out" and result.duration < 5
+    child_pid = (result.dir / "stdout.txt").read_text().strip()
+    state = subprocess.run(["ps", "-p", child_pid, "-o", "stat="], capture_output=True, text=True)
+    assert not state.stdout.strip() or state.stdout.strip().startswith("Z")
